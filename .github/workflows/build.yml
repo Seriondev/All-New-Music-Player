@@ -1,0 +1,513 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14'
+      - name: Tulis source
+        run: |
+          mkdir -p "$(dirname 'settings.gradle')"
+          cat > 'settings.gradle' <<'VZEOF'
+          pluginManagement { repositories { maven { url = 'https://maven.fabricmc.net/' }; gradlePluginPortal() } }
+          rootProject.name = 'vizkomusic'
+          VZEOF
+          mkdir -p "$(dirname 'build.gradle')"
+          cat > 'build.gradle' <<'VZEOF'
+          plugins { id 'fabric-loom' version '1.11-SNAPSHOT' }
+          version = '1.0.0'
+          repositories { mavenCentral() }
+          dependencies {
+              minecraft 'com.mojang:minecraft:1.21.10'
+              mappings loom.officialMojangMappings()
+              modImplementation 'net.fabricmc:fabric-loader:0.17.3'
+              modImplementation 'net.fabricmc.fabric-api:fabric-api:0.138.4+1.21.10'
+              implementation 'javazoom:jlayer:1.0.1'
+              include 'javazoom:jlayer:1.0.1'
+          }
+          tasks.withType(JavaCompile).configureEach { options.release = 21; options.encoding = 'UTF-8' }
+          VZEOF
+          mkdir -p "$(dirname 'src/main/resources/fabric.mod.json')"
+          cat > 'src/main/resources/fabric.mod.json' <<'VZEOF'
+          {
+            "schemaVersion": 1,
+            "id": "vizkomusic",
+            "version": "1.0.0",
+            "name": "Vizko Music",
+            "environment": "client",
+            "entrypoints": { "client": ["vizko.music.Main"] },
+            "depends": { "minecraft": "1.21.10", "fabricloader": ">=0.17.0", "fabric-api": "*" }
+          }
+          VZEOF
+          mkdir -p "$(dirname 'src/main/resources/assets/vizkomusic/lang/en_us.json')"
+          cat > 'src/main/resources/assets/vizkomusic/lang/en_us.json' <<'VZEOF'
+          {
+            "key.vizkomusic.open": "Buka Vizko Music",
+            "key.category.vizkomusic.main": "Vizko Music"
+          }
+          VZEOF
+          mkdir -p "$(dirname 'src/main/java/vizko/music/Main.java')"
+          cat > 'src/main/java/vizko/music/Main.java' <<'VZEOF'
+          package vizko.music;
+
+          import com.mojang.blaze3d.platform.InputConstants;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
+          import net.fabricmc.fabric.api.client.screen.v1.ScreenKeyboardEvents;
+          import net.minecraft.client.KeyMapping;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.resources.ResourceLocation;
+
+          public class Main implements ClientModInitializer {
+              public static KeyMapping KEY;
+
+              @Override
+              public void onInitializeClient() {
+                  KeyMapping.Category cat = KeyMapping.Category.register(
+                          ResourceLocation.fromNamespaceAndPath("vizkomusic", "main"));
+                  KEY = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+                          "key.vizkomusic.open", InputConstants.Type.KEYSYM, 345, cat)); // Right Ctrl
+
+                  Player.INSTANCE.start();
+
+                  // di dalam game
+                  ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+                      while (KEY.consumeClick()) if (mc.screen == null) mc.setScreen(new MusicScreen(null));
+                  });
+                  // di main menu / GUI apa pun
+                  ScreenEvents.AFTER_INIT.register((mc, screen, w, h) ->
+                      ScreenKeyboardEvents.afterKeyPress(screen).register((s, event) -> {
+                          if (!(s instanceof MusicScreen) && KEY.matches(event))
+                              Minecraft.getInstance().setScreen(new MusicScreen(s));
+                      }));
+              }
+          }
+          VZEOF
+          mkdir -p "$(dirname 'src/main/java/vizko/music/Player.java')"
+          cat > 'src/main/java/vizko/music/Player.java' <<'VZEOF'
+          package vizko.music;
+
+          import javazoom.jl.decoder.*;
+          import net.minecraft.client.Minecraft;
+          import org.lwjgl.openal.AL10;
+
+          import java.io.*;
+          import java.nio.ShortBuffer;
+          import java.nio.file.*;
+          import java.util.*;
+          import org.lwjgl.system.MemoryUtil;
+
+          public class Player extends Thread {
+              public static final Player INSTANCE = new Player();
+              public static final int[] FREQ = {60, 230, 910, 3600, 14000};
+
+              public final float[] eq = new float[5];
+              public volatile float volume = 0.7f;
+              public volatile boolean shuffle = false;
+              public volatile int loop = 1; // 0 mati, 1 semua, 2 satu
+              public volatile List<Path> songs = new ArrayList<>();
+              public volatile Path current;
+              public volatile boolean paused;
+              public volatile String error = "";
+              private volatile Path request;
+              private volatile boolean stopRequest;
+              private final Deque<Path> history = new ArrayDeque<>();
+
+              private int source;
+              private int[] buffers;
+              private final float[][] z = new float[2][10];
+              private final Random random = new Random();
+
+              private Player() { super("VizkoMusic"); setDaemon(true); load(); }
+
+              public Path folder() { return Minecraft.getInstance().gameDirectory.toPath().resolve("music"); }
+              private Path config() { return Minecraft.getInstance().gameDirectory.toPath().resolve("config/vizkomusic.properties"); }
+
+              public void scan() {
+                  try {
+                      Files.createDirectories(folder());
+                      try (var s = Files.list(folder())) {
+                          songs = s.filter(p -> p.getFileName().toString().toLowerCase().endsWith(".mp3"))
+                                  .sorted().toList();
+                      }
+                  } catch (IOException e) { error = "Folder tidak bisa dibaca"; }
+              }
+
+              private void load() {
+                  try (var in = Files.newInputStream(config())) {
+                      Properties p = new Properties();
+                      p.load(in);
+                      volume = Float.parseFloat(p.getProperty("volume", "0.7"));
+                      shuffle = Boolean.parseBoolean(p.getProperty("shuffle"));
+                      loop = Integer.parseInt(p.getProperty("loop", "1"));
+                      for (int i = 0; i < 5; i++) eq[i] = Float.parseFloat(p.getProperty("eq" + i, "0"));
+                  } catch (Exception ignored) {}
+                  scan();
+              }
+
+              public void save() {
+                  Properties p = new Properties();
+                  p.setProperty("volume", "" + volume);
+                  p.setProperty("shuffle", "" + shuffle);
+                  p.setProperty("loop", "" + loop);
+                  for (int i = 0; i < 5; i++) p.setProperty("eq" + i, "" + eq[i]);
+                  try {
+                      Files.createDirectories(config().getParent());
+                      try (var out = Files.newOutputStream(config())) { p.store(out, null); }
+                  } catch (IOException ignored) {}
+              }
+
+              public void play(Path p) {
+                  if (current != null) history.push(current);
+                  stopRequest = false; paused = false; request = p;
+              }
+              public void stopMusic() { stopRequest = true; request = null; }
+              public void toggle() {
+                  if (current != null) paused = !paused;
+                  else if (!songs.isEmpty()) play(songs.get(0));
+              }
+              public void next() { Path n = pick(true); if (n != null) play(n); }
+              public void previous() {
+                  Path p = history.poll();
+                  if (p != null) { stopRequest = false; paused = false; request = p; }
+              }
+
+              private Path pick(boolean manual) {
+                  List<Path> list = songs;
+                  if (list.isEmpty()) return null;
+                  if (shuffle) {
+                      Path n = list.get(random.nextInt(list.size()));
+                      while (list.size() > 1 && n.equals(current)) n = list.get(random.nextInt(list.size()));
+                      return n;
+                  }
+                  int i = list.indexOf(current) + 1;
+                  if (i >= list.size()) return (loop == 1 || manual) ? list.get(0) : null;
+                  return list.get(i);
+              }
+
+              @Override
+              public void run() {
+                  while (true) {
+                      try {
+                          if (stopRequest) { stopRequest = false; current = null; }
+                          if (request != null) { Path p = request; request = null; stream(p); }
+                          else Thread.sleep(50);
+                      } catch (Throwable t) {
+                          error = "Gagal play: " + t.getClass().getSimpleName();
+                          current = null;
+                          release();
+                      }
+                  }
+              }
+
+              private boolean interrupted_() { return stopRequest || request != null; }
+
+              private void stream(Path path) throws Exception {
+                  current = path; error = "";
+                  for (float[] a : z) Arrays.fill(a, 0);
+                  release();
+                  source = AL10.alGenSources();
+                  buffers = new int[6];
+                  AL10.alGenBuffers(buffers);
+                  AL10.alSourcei(source, AL10.AL_SOURCE_RELATIVE, AL10.AL_TRUE);
+                  Deque<Integer> free = new ArrayDeque<>();
+                  for (int b : buffers) free.add(b);
+
+                  boolean ended = false;
+                  try (InputStream in = new BufferedInputStream(Files.newInputStream(path))) {
+                      Bitstream bits = new Bitstream(in);
+                      Decoder decoder = new Decoder();
+                      while (!interrupted_()) {
+                          // sound engine direload: ulang lagu ini
+                          if (!AL10.alIsSource(source)) { request = path; return; }
+                          AL10.alSourcef(source, AL10.AL_GAIN, volume);
+                          if (paused) {
+                              AL10.alSourcePause(source);
+                              Thread.sleep(50);
+                              continue;
+                          }
+                          int done = AL10.alGetSourcei(source, AL10.AL_BUFFERS_PROCESSED);
+                          while (done-- > 0) free.add(AL10.alSourceUnqueueBuffers(source));
+
+                          while (!ended && !free.isEmpty()) {
+                              ShortArray pcm = new ShortArray();
+                              int rate = 44100, channels = 2;
+                              for (int f = 0; f < 4; f++) {
+                                  Header h = bits.readFrame();
+                                  if (h == null) { ended = true; break; }
+                                  SampleBuffer s = (SampleBuffer) decoder.decodeFrame(h, bits);
+                                  rate = s.getSampleFrequency();
+                                  channels = s.getChannelCount();
+                                  pcm.add(s.getBuffer(), s.getBufferLength());
+                                  bits.closeFrame();
+                              }
+                              if (pcm.size == 0) break;
+                              equalize(pcm, rate, channels);
+                              ShortBuffer nb = MemoryUtil.memAllocShort(pcm.size);
+                              nb.put(pcm.data, 0, pcm.size).flip();
+                              int buf = free.poll();
+                              AL10.alBufferData(buf, channels == 1 ? AL10.AL_FORMAT_MONO16 : AL10.AL_FORMAT_STEREO16, nb, rate);
+                              MemoryUtil.memFree(nb);
+                              AL10.alSourceQueueBuffers(source, buf);
+                          }
+
+                          int queued = AL10.alGetSourcei(source, AL10.AL_BUFFERS_QUEUED);
+                          if (ended && queued == 0) break;
+                          if (queued > 0 && AL10.alGetSourcei(source, AL10.AL_SOURCE_STATE) != AL10.AL_PLAYING)
+                              AL10.alSourcePlay(source);
+                          Thread.sleep(15);
+                      }
+                  }
+                  release();
+                  if (!interrupted_()) {
+                      Path n = loop == 2 ? path : pick(false);
+                      if (n == null) current = null;
+                      else { if (!n.equals(path)) history.push(path); request = n; }
+                  }
+              }
+
+              private void release() {
+                  if (buffers == null) return;
+                  if (AL10.alIsSource(source)) {
+                      AL10.alSourceStop(source);
+                      AL10.alSourcei(source, AL10.AL_BUFFER, 0);
+                      AL10.alDeleteSources(source);
+                      AL10.alDeleteBuffers(buffers);
+                  }
+                  buffers = null;
+              }
+
+              private void equalize(ShortArray pcm, int rate, int channels) {
+                  for (int band = 0; band < 5; band++) {
+                      float db = eq[band];
+                      if (db == 0 || FREQ[band] >= rate / 2) continue;
+                      double a = Math.pow(10, db / 40.0);
+                      double w = 2 * Math.PI * FREQ[band] / rate;
+                      double alpha = Math.sin(w) / 2.0;
+                      double a0 = 1 + alpha / a;
+                      float b0 = (float) ((1 + alpha * a) / a0);
+                      float b1 = (float) (-2 * Math.cos(w) / a0);
+                      float b2 = (float) ((1 - alpha * a) / a0);
+                      float a2 = (float) ((1 - alpha / a) / a0);
+                      for (int c = 0; c < channels; c++) {
+                          float z1 = z[c][band * 2], z2 = z[c][band * 2 + 1];
+                          for (int i = c; i < pcm.size; i += channels) {
+                              float x = pcm.data[i];
+                              float y = b0 * x + z1;
+                              z1 = b1 * (x - y) + z2;
+                              z2 = b2 * x - a2 * y;
+                              pcm.data[i] = (short) Math.max(-32768, Math.min(32767, y));
+                          }
+                          z[c][band * 2] = z1;
+                          z[c][band * 2 + 1] = z2;
+                      }
+                  }
+              }
+
+              private static class ShortArray {
+                  short[] data = new short[16384];
+                  int size;
+                  void add(short[] src, int n) {
+                      if (size + n > data.length) data = Arrays.copyOf(data, (size + n) * 2);
+                      System.arraycopy(src, 0, data, size, n);
+                      size += n;
+                  }
+              }
+          }
+          VZEOF
+          mkdir -p "$(dirname 'src/main/java/vizko/music/MusicScreen.java')"
+          cat > 'src/main/java/vizko/music/MusicScreen.java' <<'VZEOF'
+          package vizko.music;
+
+          import net.minecraft.Util;
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.screens.Screen;
+          import net.minecraft.client.input.KeyEvent;
+          import net.minecraft.client.input.MouseButtonEvent;
+          import net.minecraft.network.chat.Component;
+
+          import java.nio.file.Path;
+          import java.util.List;
+
+          public class MusicScreen extends Screen {
+              private static final int W = 280, H = 220, ROWS = 11;
+              private final Screen parent;
+              private final Player p = Player.INSTANCE;
+              private int tab, scroll, drag = -1;
+              private float scale = 1;
+              private int left, top;
+
+              public MusicScreen(Screen parent) {
+                  super(Component.literal("Vizko Music"));
+                  this.parent = parent;
+              }
+
+              @Override
+              protected void init() {
+                  p.scan();
+                  scale = Math.min(1f, Math.min(width / (W + 8f), height / (H + 8f)));
+                  left = (int) ((width / scale - W) / 2);
+                  top = (int) ((height / scale - H) / 2);
+              }
+
+              @Override
+              public void renderBackground(GuiGraphics g, int mx, int my, float dt) {
+                  g.fill(0, 0, width, height, 0x90000000);
+              }
+
+              private void text(GuiGraphics g, String s, int x, int y) {
+                  g.drawString(font, s, left + x, top + y, 0xFFFFFFFF, false);
+              }
+
+              private void button(GuiGraphics g, String s, int x, int y, int w, boolean on) {
+                  g.fill(left + x, top + y, left + x + w, top + y + 16, on ? 0xFF4296FA : 0xFF274972);
+                  g.drawCenteredString(font, s, left + x + w / 2, top + y + 4, 0xFFFFFFFF);
+              }
+
+              private void slider(GuiGraphics g, String label, float value, int y) {
+                  g.fill(left + 8, top + y, left + W - 8, top + y + 14, 0xFF1D2F49);
+                  int gx = left + 8 + (int) (value * (W - 24));
+                  g.fill(gx, top + y + 1, gx + 8, top + y + 13, 0xFF4296FA);
+                  g.drawCenteredString(font, label, left + W / 2, top + y + 3, 0xFFFFFFFF);
+              }
+
+              @Override
+              public void render(GuiGraphics g, int mouseX, int mouseY, float dt) {
+                  super.render(g, mouseX, mouseY, dt);
+                  g.pose().pushMatrix();
+                  g.pose().scale(scale, scale);
+
+                  g.fill(left - 1, top - 1, left + W + 1, top + H + 1, 0xFF6E6E80);
+                  g.fill(left, top, left + W, top + H, 0xF00F0F0F);
+                  g.fill(left, top, left + W, top + 16, 0xFF294A7A);
+                  text(g, "Vizko Music", 6, 4);
+                  text(g, "X", W - 12, 4);
+
+                  button(g, "Lagu", 8, 20, 64, tab == 0);
+                  button(g, "Equalizer", 76, 20, 64, tab == 1);
+
+                  if (tab == 0) {
+                      button(g, "Refresh", 144, 20, 62, false);
+                      button(g, "Folder", 210, 20, 62, false);
+                      List<Path> songs = p.songs;
+                      if (songs.isEmpty()) text(g, "Belum ada .mp3 di folder 'music'", 8, 46);
+                      for (int i = 0; i < ROWS - 3 && i + scroll < songs.size(); i++) {
+                          Path s = songs.get(i + scroll);
+                          int y = 40 + i * 13;
+                          if (s.equals(p.current)) g.fill(left + 8, top + y, left + W - 26, top + y + 12, 0xFF2D5F9E);
+                          text(g, font.plainSubstrByWidth(s.getFileName().toString(), W - 42), 11, y + 2);
+                      }
+                      button(g, "^", W - 22, 40, 14, false);
+                      button(g, "v", W - 22, 126, 14, false);
+                  } else {
+                      for (int i = 0; i < 5; i++)
+                          slider(g, Player.FREQ[i] + " Hz: " + Math.round(p.eq[i]) + " dB", (p.eq[i] + 12) / 24f, 42 + i * 18);
+                      button(g, "Reset", 8, 132, 64, false);
+                  }
+
+                  String now = p.error.isEmpty()
+                          ? (p.current == null ? "Tidak ada lagu" : p.current.getFileName().toString())
+                          : p.error;
+                  text(g, font.plainSubstrByWidth(now, W - 16), 8, 151);
+                  button(g, "<<", 8, 164, 40, false);
+                  button(g, p.current == null || p.paused ? "Play" : "Pause", 52, 164, 70, false);
+                  button(g, "Stop", 126, 164, 70, false);
+                  button(g, ">>", 200, 164, 72, false);
+                  button(g, "Acak: " + (p.shuffle ? "ON" : "OFF"), 8, 183, 130, p.shuffle);
+                  button(g, "Loop: " + new String[]{"OFF", "SEMUA", "SATU"}[p.loop], 142, 183, 130, p.loop != 0);
+                  slider(g, "Volume: " + Math.round(p.volume * 100) + "%", p.volume, 202);
+                  g.pose().popMatrix();
+              }
+
+              private boolean in(double mx, double my, int x, int y, int w, int h) {
+                  return mx >= left + x && mx < left + x + w && my >= top + y && my < top + y + h;
+              }
+
+              private void slide(double mx) {
+                  float v = (float) Math.max(0, Math.min(1, (mx - left - 12) / (W - 24)));
+                  if (drag == 5) p.volume = v;
+                  else if (drag >= 0) p.eq[drag] = Math.round(v * 24 - 12);
+              }
+
+              @Override
+              public boolean mouseClicked(MouseButtonEvent e, boolean dbl) {
+                  double x = e.x() / scale, y = e.y() / scale;
+                  if (in(x, y, W - 18, 0, 18, 16)) onClose();
+                  else if (in(x, y, 8, 20, 64, 16)) tab = 0;
+                  else if (in(x, y, 76, 20, 64, 16)) tab = 1;
+                  else if (in(x, y, 8, 164, 40, 16)) p.previous();
+                  else if (in(x, y, 52, 164, 70, 16)) p.toggle();
+                  else if (in(x, y, 126, 164, 70, 16)) p.stopMusic();
+                  else if (in(x, y, 200, 164, 72, 16)) p.next();
+                  else if (in(x, y, 8, 183, 130, 16)) p.shuffle = !p.shuffle;
+                  else if (in(x, y, 142, 183, 130, 16)) p.loop = (p.loop + 1) % 3;
+                  else if (in(x, y, 8, 202, W - 16, 14)) drag = 5;
+                  else if (tab == 0) {
+                      if (in(x, y, 144, 20, 62, 16)) p.scan();
+                      else if (in(x, y, 210, 20, 62, 16)) Util.getPlatform().openPath(p.folder());
+                      else if (in(x, y, W - 22, 40, 14, 16)) move(-5);
+                      else if (in(x, y, W - 22, 126, 14, 16)) move(5);
+                      else if (in(x, y, 8, 40, W - 34, (ROWS - 3) * 13)) {
+                          int i = (int) ((y - top - 40) / 13) + scroll;
+                          if (i < p.songs.size()) p.play(p.songs.get(i));
+                      }
+                  } else {
+                      for (int i = 0; i < 5; i++) if (in(x, y, 8, 42 + i * 18, W - 16, 14)) drag = i;
+                      if (in(x, y, 8, 132, 64, 16)) for (int i = 0; i < 5; i++) p.eq[i] = 0;
+                  }
+                  slide(x);
+                  return true;
+              }
+
+              private void move(int n) {
+                  scroll = Math.max(0, Math.min(Math.max(0, p.songs.size() - (ROWS - 3)), scroll + n));
+              }
+
+              @Override
+              public boolean mouseDragged(MouseButtonEvent e, double dx, double dy) {
+                  slide(e.x() / scale);
+                  return true;
+              }
+
+              @Override
+              public boolean mouseReleased(MouseButtonEvent e) {
+                  drag = -1;
+                  return true;
+              }
+
+              @Override
+              public boolean mouseScrolled(double mx, double my, double sx, double sy) {
+                  move(sy > 0 ? -1 : 1);
+                  return true;
+              }
+
+              @Override
+              public boolean keyPressed(KeyEvent e) {
+                  if (Main.KEY.matches(e)) { onClose(); return true; }
+                  return super.keyPressed(e);
+              }
+
+              @Override
+              public void onClose() {
+                  p.save();
+                  minecraft.setScreen(parent);
+              }
+
+              @Override
+              public boolean isPauseScreen() { return false; }
+          }
+          VZEOF
+      - name: Build
+        run: gradle build --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vizkomusic
+          path: build/libs/*.jar
