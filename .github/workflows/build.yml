@@ -21,7 +21,7 @@ jobs:
           mkdir -p "$(dirname 'build.gradle')"
           cat > 'build.gradle' <<'VZEOF'
           plugins { id 'fabric-loom' version '1.11-SNAPSHOT' }
-          version = '1.0.0'
+          version = '1.1.0'
           repositories { mavenCentral() }
           dependencies {
               minecraft 'com.mojang:minecraft:1.21.10'
@@ -38,7 +38,7 @@ jobs:
           {
             "schemaVersion": 1,
             "id": "vizkomusic",
-            "version": "1.0.0",
+            "version": "1.1.0",
             "name": "Vizko Music",
             "environment": "client",
             "entrypoints": { "client": ["vizko.music.Main"] },
@@ -119,6 +119,8 @@ jobs:
               public volatile String error = "";
               private volatile Path request;
               private volatile boolean stopRequest;
+              public volatile float position, duration;
+              private volatile float startAt;
               private final Deque<Path> history = new ArrayDeque<>();
 
               private int source;
@@ -167,7 +169,15 @@ jobs:
 
               public void play(Path p) {
                   if (current != null) history.push(current);
-                  stopRequest = false; paused = false; request = p;
+                  stopRequest = false; paused = false; startAt = 0; position = 0; request = p;
+              }
+              public void seek(float sec) {
+                  Path c = current;
+                  if (c != null) { startAt = sec; position = sec; request = c; }
+              }
+              private static float seconds(Header h) {
+                  int n = h.layer() == 1 ? 384 : (h.layer() == 3 && h.version() != Header.MPEG1) ? 576 : 1152;
+                  return n / (float) h.frequency();
               }
               public void stopMusic() { stopRequest = true; request = null; }
               public void toggle() {
@@ -177,7 +187,7 @@ jobs:
               public void next() { Path n = pick(true); if (n != null) play(n); }
               public void previous() {
                   Path p = history.poll();
-                  if (p != null) { stopRequest = false; paused = false; request = p; }
+                  if (p != null) { stopRequest = false; paused = false; startAt = 0; request = p; }
               }
 
               private Path pick(boolean manual) {
@@ -221,13 +231,32 @@ jobs:
                   Deque<Integer> free = new ArrayDeque<>();
                   for (int b : buffers) free.add(b);
 
+                  float total = 0;
+                  try (InputStream in = new BufferedInputStream(Files.newInputStream(path))) {
+                      Bitstream bits = new Bitstream(in);
+                      Header h;
+                      while ((h = bits.readFrame()) != null) { total += seconds(h); bits.closeFrame(); }
+                  }
+                  duration = total;
+                  float played = startAt;
+                  startAt = 0;
+                  position = played;
+                  Map<Integer, Float> lengths = new HashMap<>();
+
                   boolean ended = false;
                   try (InputStream in = new BufferedInputStream(Files.newInputStream(path))) {
                       Bitstream bits = new Bitstream(in);
                       Decoder decoder = new Decoder();
+                      float skipped = 0;
+                      while (skipped < played) {
+                          Header h = bits.readFrame();
+                          if (h == null) break;
+                          skipped += seconds(h);
+                          bits.closeFrame();
+                      }
                       while (!interrupted_()) {
                           // sound engine direload: ulang lagu ini
-                          if (!AL10.alIsSource(source)) { request = path; return; }
+                          if (!AL10.alIsSource(source)) { startAt = position; request = path; return; }
                           AL10.alSourcef(source, AL10.AL_GAIN, volume);
                           if (paused) {
                               AL10.alSourcePause(source);
@@ -235,7 +264,12 @@ jobs:
                               continue;
                           }
                           int done = AL10.alGetSourcei(source, AL10.AL_BUFFERS_PROCESSED);
-                          while (done-- > 0) free.add(AL10.alSourceUnqueueBuffers(source));
+                          while (done-- > 0) {
+                              int b = AL10.alSourceUnqueueBuffers(source);
+                              played += lengths.getOrDefault(b, 0f);
+                              free.add(b);
+                          }
+                          position = played + AL10.alGetSourcef(source, org.lwjgl.openal.AL11.AL_SEC_OFFSET);
 
                           while (!ended && !free.isEmpty()) {
                               ShortArray pcm = new ShortArray();
@@ -256,6 +290,7 @@ jobs:
                               int buf = free.poll();
                               AL10.alBufferData(buf, channels == 1 ? AL10.AL_FORMAT_MONO16 : AL10.AL_FORMAT_STEREO16, nb, rate);
                               MemoryUtil.memFree(nb);
+                              lengths.put(buf, pcm.size / (float) (channels * rate));
                               AL10.alSourceQueueBuffers(source, buf);
                           }
 
@@ -335,19 +370,35 @@ jobs:
           import net.minecraft.network.chat.Component;
 
           import java.nio.file.Path;
-          import java.util.List;
+          import java.util.*;
+          import java.util.function.DoubleConsumer;
 
           public class MusicScreen extends Screen {
-              private static final int W = 280, H = 220, ROWS = 11;
+              private static final int W = 240, H = 220, ROWS = 7;
+              private static final int SURFACE = 0xFF141218, CONTAINER = 0xFF2B2930, PRIMARY = 0xFFD0BCFF,
+                      ON_PRIMARY = 0xFF381E72, TONAL = 0xFF4A4458, TEXT = 0xFFE6E0E9, SUB = 0xFFCAC4D0;
+              private static final String[] TABS = {"Player", "Musik", "EQ", "Credit"};
+
+              private record Hit(int x, int y, int w, int h, Runnable action) {}
+              private record Drag(int x, int w, DoubleConsumer move, Runnable end) {}
+
               private final Screen parent;
               private final Player p = Player.INSTANCE;
-              private int tab, scroll, drag = -1;
-              private float scale = 1;
-              private int left, top;
+              private final List<Hit> hits = new ArrayList<>();
+              private final Map<String, Drag> sliders = new HashMap<>();
+              private final Map<String, int[]> sliderBounds = new HashMap<>();
+              private Drag drag;
+              private static int tab;
+              private int oldTab, scroll, left, top;
+              private long switched, opened;
+              private float scale = 1, seekPreview = -1, indicator = -1;
+              private double pressY, dragY;
+              private boolean listPress, listMoved;
 
               public MusicScreen(Screen parent) {
                   super(Component.literal("Vizko Music"));
                   this.parent = parent;
+                  opened = System.nanoTime();
               }
 
               @Override
@@ -360,132 +411,245 @@ jobs:
 
               @Override
               public void renderBackground(GuiGraphics g, int mx, int my, float dt) {
-                  g.fill(0, 0, width, height, 0x90000000);
+                  g.fill(0, 0, width, height, 0x99000000);
               }
 
-              private void text(GuiGraphics g, String s, int x, int y) {
-                  g.drawString(font, s, left + x, top + y, 0xFFFFFFFF, false);
+              private static float ease(long since, float ms) {
+                  float t = Math.min(1f, (System.nanoTime() - since) / 1_000_000f / ms);
+                  return 1 - (1 - t) * (1 - t) * (1 - t);
               }
 
-              private void button(GuiGraphics g, String s, int x, int y, int w, boolean on) {
-                  g.fill(left + x, top + y, left + x + w, top + y + 16, on ? 0xFF4296FA : 0xFF274972);
-                  g.drawCenteredString(font, s, left + x + w / 2, top + y + 4, 0xFFFFFFFF);
+              // kotak rounded, koordinat relatif panel
+              private void round(GuiGraphics g, int x, int y, int w, int h, int r, int color) {
+                  x += left; y += top;
+                  r = Math.min(r, Math.min(w, h) / 2);
+                  g.fill(x, y + r, x + w, y + h - r, color);
+                  for (int i = 0; i < r; i++) {
+                      double d = r - i - 0.5;
+                      int in = r - (int) Math.round(Math.sqrt(r * r - d * d));
+                      g.fill(x + in, y + i, x + w - in, y + i + 1, color);
+                      g.fill(x + in, y + h - i - 1, x + w - in, y + h - i, color);
+                  }
               }
 
-              private void slider(GuiGraphics g, String label, float value, int y) {
-                  g.fill(left + 8, top + y, left + W - 8, top + y + 14, 0xFF1D2F49);
-                  int gx = left + 8 + (int) (value * (W - 24));
-                  g.fill(gx, top + y + 1, gx + 8, top + y + 13, 0xFF4296FA);
-                  g.drawCenteredString(font, label, left + W / 2, top + y + 3, 0xFFFFFFFF);
+              private void text(GuiGraphics g, String s, int x, int y, int color) {
+                  g.drawString(font, s, left + x, top + y, color, false);
+              }
+
+              private void center(GuiGraphics g, String s, int x, int y, int color) {
+                  text(g, s, x - font.width(s) / 2, y, color);
+              }
+
+              private String fit(String s, int w) { return font.plainSubstrByWidth(s, w); }
+
+              private static String name(Path path) {
+                  String n = path.getFileName().toString();
+                  return n.substring(0, n.length() - 4);
+              }
+
+              private static String time(float s) {
+                  return (int) s / 60 + ":" + String.format("%02d", (int) s % 60);
+              }
+
+              private void button(GuiGraphics g, String s, int x, int y, int w, int h, boolean filled, Runnable r) {
+                  round(g, x, y, w, h, h / 2, filled ? PRIMARY : TONAL);
+                  center(g, s, x + w / 2, y + (h - 8) / 2, filled ? ON_PRIMARY : TEXT);
+                  hits.add(new Hit(x, y, w, h, r));
+              }
+
+              private void slider(GuiGraphics g, String id, int x, int y, int w, float v, DoubleConsumer move, Runnable end) {
+                  v = Math.max(0, Math.min(1, v));
+                  int knob = x + (int) (v * w);
+                  round(g, x, y + 3, w, 4, 2, TONAL);
+                  if (knob - x >= 4) round(g, x, y + 3, knob - x, 4, 2, PRIMARY);
+                  round(g, knob - 2, y - 1, 5, 12, 2, PRIMARY);
+                  sliders.put(id, new Drag(x, w, move, end));
+                  sliderBounds.put(id, new int[]{x - 6, y - 4, w + 12, 18});
+              }
+
+              private void page(GuiGraphics g, int which) {
+                  if (which == 0) playerPage(g);
+                  else if (which == 1) listPage(g);
+                  else if (which == 2) eqPage(g);
+                  else creditPage(g);
+              }
+
+              private void playerPage(GuiGraphics g) {
+                  Path c = p.current;
+                  round(g, 90, 24, 60, 60, 14, TONAL);
+                  g.pose().pushMatrix();
+                  g.pose().translate(left + 120, top + 54);
+                  g.pose().scale(3, 3);
+                  g.drawString(font, "\u266B", -font.width("\u266B") / 2, -4, PRIMARY, false);
+                  g.pose().popMatrix();
+                  String title = !p.error.isEmpty() ? p.error : c == null ? "Belum ada lagu diputar" : name(c);
+                  center(g, fit(title, W - 24), 120, 90, TEXT);
+
+                  float dur = c == null ? 0 : p.duration;
+                  float pos = c == null ? 0 : seekPreview >= 0 ? seekPreview * dur : p.position;
+                  slider(g, "seek", 14, 103, W - 28, dur > 0 ? pos / dur : 0,
+                          v -> seekPreview = (float) v,
+                          () -> { if (seekPreview >= 0 && p.duration > 0) p.seek(seekPreview * p.duration); seekPreview = -1; });
+                  text(g, time(pos), 14, 116, SUB);
+                  String end = time(dur);
+                  text(g, end, W - 14 - font.width(end), 116, SUB);
+
+                  button(g, "Acak", 8, 131, 36, 20, p.shuffle, () -> p.shuffle = !p.shuffle);
+                  button(g, "Stop", 48, 131, 28, 20, false, p::stopMusic);
+                  button(g, "<<", 80, 131, 26, 20, false, p::previous);
+                  button(g, c == null || p.paused ? "Play" : "Pause", 110, 127, 44, 28, true, p::toggle);
+                  button(g, ">>", 158, 131, 26, 20, false, p::next);
+                  button(g, new String[]{"Loop", "Semua", "Satu"}[p.loop], 188, 131, 44, 20, p.loop != 0,
+                          () -> p.loop = (p.loop + 1) % 3);
+
+                  text(g, "Vol " + Math.round(p.volume * 100) + "%", 14, 170, SUB);
+                  slider(g, "vol", 66, 169, W - 80, p.volume, v -> p.volume = (float) v, () -> {});
+              }
+
+              private void listPage(GuiGraphics g) {
+                  List<Path> songs = p.songs;
+                  text(g, songs.size() + " lagu", 10, 28, SUB);
+                  button(g, "Refresh", 120, 24, 54, 16, false, p::scan);
+                  button(g, "Folder", 178, 24, 54, 16, false, () -> Util.getPlatform().openPath(p.folder()));
+                  if (songs.isEmpty()) center(g, "Taruh file .mp3 di folder 'music'", 120, 90, SUB);
+                  scroll = Math.max(0, Math.min(scroll, songs.size() - ROWS));
+                  for (int i = 0; i < ROWS && i + scroll < songs.size(); i++) {
+                      Path s = songs.get(i + scroll);
+                      boolean on = s.equals(p.current);
+                      int y = 45 + i * 20;
+                      round(g, 8, y, W - 20, 18, 6, on ? TONAL : CONTAINER);
+                      text(g, fit(name(s), W - 36), 15, y + 5, on ? PRIMARY : TEXT);
+                      hits.add(new Hit(8, y, W - 20, 18, () -> p.play(s)));
+                  }
+                  if (songs.size() > ROWS) {
+                      int bar = Math.max(14, 138 * ROWS / songs.size());
+                      round(g, W - 8, 45 + (138 - bar) * scroll / (songs.size() - ROWS), 3, bar, 1, PRIMARY);
+                  }
+              }
+
+              private void eqPage(GuiGraphics g) {
+                  for (int i = 0; i < 5; i++) {
+                      int band = i, y = 28 + i * 27;
+                      String hz = Player.FREQ[i] < 1000 ? Player.FREQ[i] + " Hz" : Player.FREQ[i] / 1000f + " kHz";
+                      text(g, hz, 10, y + 1, SUB);
+                      slider(g, "eq" + i, 62, y, 130, (p.eq[i] + 12) / 24f,
+                              v -> p.eq[band] = Math.round(v * 24 - 12), () -> {});
+                      text(g, (p.eq[i] > 0 ? "+" : "") + Math.round(p.eq[i]) + " dB", 201, y + 1, TEXT);
+                  }
+                  button(g, "Reset", 90, 166, 60, 18, false, () -> Arrays.fill(p.eq, 0f));
+              }
+
+              private void creditPage(GuiGraphics g) {
+                  round(g, 16, 32, W - 32, 140, 14, CONTAINER);
+                  center(g, "Vizko Music", 120, 48, PRIMARY);
+                  center(g, "Versi 1.1.0", 120, 62, SUB);
+                  center(g, "Dibuat oleh", 120, 88, SUB);
+                  center(g, "Vizko Vico", 120, 101, TEXT);
+                  center(g, "Dibantu Claude (Anthropic)", 120, 126, SUB);
+                  center(g, "Decoder MP3: JLayer, JavaZoom", 120, 150, SUB);
               }
 
               @Override
               public void render(GuiGraphics g, int mouseX, int mouseY, float dt) {
-                  super.render(g, mouseX, mouseY, dt);
+                  hits.clear();
+                  sliders.clear();
+                  sliderBounds.clear();
                   g.pose().pushMatrix();
                   g.pose().scale(scale, scale);
+                  g.pose().translate(0, (1 - ease(opened, 220)) * 24);
 
-                  g.fill(left - 1, top - 1, left + W + 1, top + H + 1, 0xFF6E6E80);
-                  g.fill(left, top, left + W, top + H, 0xF00F0F0F);
-                  g.fill(left, top, left + W, top + 16, 0xFF294A7A);
-                  text(g, "Vizko Music", 6, 4);
-                  text(g, "X", W - 12, 4);
+                  round(g, 0, 0, W, H, 14, SURFACE);
+                  text(g, "Vizko Music", 12, 9, TEXT);
+                  button(g, "x", W - 24, 4, 18, 16, false, this::onClose);
 
-                  button(g, "Lagu", 8, 20, 64, tab == 0);
-                  button(g, "Equalizer", 76, 20, 64, tab == 1);
+                  float t = ease(switched, 260);
+                  g.enableScissor(left, top + 22, left + W, top + 188);
+                  if (t < 1 && oldTab != tab) {
+                      int dir = tab > oldTab ? 1 : -1;
+                      g.pose().pushMatrix();
+                      g.pose().translate(-dir * W * t, 0);
+                      page(g, oldTab);
+                      g.pose().popMatrix();
+                      hits.removeIf(h -> h.y() >= 22);
+                      sliders.clear();
+                      sliderBounds.clear();
+                      g.pose().pushMatrix();
+                      g.pose().translate(dir * W * (1 - t), 0);
+                      page(g, tab);
+                      g.pose().popMatrix();
+                  } else page(g, tab);
+                  g.disableScissor();
 
-                  if (tab == 0) {
-                      button(g, "Refresh", 144, 20, 62, false);
-                      button(g, "Folder", 210, 20, 62, false);
-                      List<Path> songs = p.songs;
-                      if (songs.isEmpty()) text(g, "Belum ada .mp3 di folder 'music'", 8, 46);
-                      for (int i = 0; i < ROWS - 3 && i + scroll < songs.size(); i++) {
-                          Path s = songs.get(i + scroll);
-                          int y = 40 + i * 13;
-                          if (s.equals(p.current)) g.fill(left + 8, top + y, left + W - 26, top + y + 12, 0xFF2D5F9E);
-                          text(g, font.plainSubstrByWidth(s.getFileName().toString(), W - 42), 11, y + 2);
-                      }
-                      button(g, "^", W - 22, 40, 14, false);
-                      button(g, "v", W - 22, 126, 14, false);
-                  } else {
-                      for (int i = 0; i < 5; i++)
-                          slider(g, Player.FREQ[i] + " Hz: " + Math.round(p.eq[i]) + " dB", (p.eq[i] + 12) / 24f, 42 + i * 18);
-                      button(g, "Reset", 8, 132, 64, false);
+                  round(g, 6, 189, W - 12, 27, 10, CONTAINER);
+                  int slot = (W - 12) / 4;
+                  float target = 6 + tab * slot;
+                  if (indicator < 0) indicator = target;
+                  indicator += (target - indicator) * Math.min(1f, dt * 0.6f);
+                  round(g, Math.round(indicator) + 6, 193, slot - 12, 19, 9, TONAL);
+                  for (int i = 0; i < 4; i++) {
+                      int n = i;
+                      center(g, TABS[i], 6 + i * slot + slot / 2, 199, i == tab ? PRIMARY : SUB);
+                      hits.add(new Hit(6 + i * slot, 189, slot, 27, () -> {
+                          if (n != tab) { oldTab = tab; tab = n; switched = System.nanoTime(); }
+                      }));
                   }
-
-                  String now = p.error.isEmpty()
-                          ? (p.current == null ? "Tidak ada lagu" : p.current.getFileName().toString())
-                          : p.error;
-                  text(g, font.plainSubstrByWidth(now, W - 16), 8, 151);
-                  button(g, "<<", 8, 164, 40, false);
-                  button(g, p.current == null || p.paused ? "Play" : "Pause", 52, 164, 70, false);
-                  button(g, "Stop", 126, 164, 70, false);
-                  button(g, ">>", 200, 164, 72, false);
-                  button(g, "Acak: " + (p.shuffle ? "ON" : "OFF"), 8, 183, 130, p.shuffle);
-                  button(g, "Loop: " + new String[]{"OFF", "SEMUA", "SATU"}[p.loop], 142, 183, 130, p.loop != 0);
-                  slider(g, "Volume: " + Math.round(p.volume * 100) + "%", p.volume, 202);
                   g.pose().popMatrix();
-              }
-
-              private boolean in(double mx, double my, int x, int y, int w, int h) {
-                  return mx >= left + x && mx < left + x + w && my >= top + y && my < top + y + h;
-              }
-
-              private void slide(double mx) {
-                  float v = (float) Math.max(0, Math.min(1, (mx - left - 12) / (W - 24)));
-                  if (drag == 5) p.volume = v;
-                  else if (drag >= 0) p.eq[drag] = Math.round(v * 24 - 12);
               }
 
               @Override
               public boolean mouseClicked(MouseButtonEvent e, boolean dbl) {
-                  double x = e.x() / scale, y = e.y() / scale;
-                  if (in(x, y, W - 18, 0, 18, 16)) onClose();
-                  else if (in(x, y, 8, 20, 64, 16)) tab = 0;
-                  else if (in(x, y, 76, 20, 64, 16)) tab = 1;
-                  else if (in(x, y, 8, 164, 40, 16)) p.previous();
-                  else if (in(x, y, 52, 164, 70, 16)) p.toggle();
-                  else if (in(x, y, 126, 164, 70, 16)) p.stopMusic();
-                  else if (in(x, y, 200, 164, 72, 16)) p.next();
-                  else if (in(x, y, 8, 183, 130, 16)) p.shuffle = !p.shuffle;
-                  else if (in(x, y, 142, 183, 130, 16)) p.loop = (p.loop + 1) % 3;
-                  else if (in(x, y, 8, 202, W - 16, 14)) drag = 5;
-                  else if (tab == 0) {
-                      if (in(x, y, 144, 20, 62, 16)) p.scan();
-                      else if (in(x, y, 210, 20, 62, 16)) Util.getPlatform().openPath(p.folder());
-                      else if (in(x, y, W - 22, 40, 14, 16)) move(-5);
-                      else if (in(x, y, W - 22, 126, 14, 16)) move(5);
-                      else if (in(x, y, 8, 40, W - 34, (ROWS - 3) * 13)) {
-                          int i = (int) ((y - top - 40) / 13) + scroll;
-                          if (i < p.songs.size()) p.play(p.songs.get(i));
+                  double x = e.x() / scale - left, y = e.y() / scale - top;
+                  for (var entry : sliderBounds.entrySet()) {
+                      int[] b = entry.getValue();
+                      if (x >= b[0] && x < b[0] + b[2] && y >= b[1] && y < b[1] + b[3]) {
+                          drag = sliders.get(entry.getKey());
+                          slide(x);
+                          return true;
                       }
-                  } else {
-                      for (int i = 0; i < 5; i++) if (in(x, y, 8, 42 + i * 18, W - 16, 14)) drag = i;
-                      if (in(x, y, 8, 132, 64, 16)) for (int i = 0; i < 5; i++) p.eq[i] = 0;
                   }
-                  slide(x);
+                  if (tab == 1 && y >= 45 && y < 188) {
+                      listPress = true; listMoved = false; pressY = dragY = y;
+                      return true;
+                  }
+                  press(x, y);
                   return true;
               }
 
-              private void move(int n) {
-                  scroll = Math.max(0, Math.min(Math.max(0, p.songs.size() - (ROWS - 3)), scroll + n));
+              private void press(double x, double y) {
+                  for (Hit h : List.copyOf(hits))
+                      if (x >= h.x() && x < h.x() + h.w() && y >= h.y() && y < h.y() + h.h()) {
+                          h.action().run();
+                          return;
+                      }
+              }
+
+              private void slide(double x) {
+                  drag.move().accept(Math.max(0, Math.min(1, (x - drag.x()) / drag.w())));
               }
 
               @Override
               public boolean mouseDragged(MouseButtonEvent e, double dx, double dy) {
-                  slide(e.x() / scale);
+                  double x = e.x() / scale - left, y = e.y() / scale - top;
+                  if (drag != null) slide(x);
+                  else if (listPress) {
+                      if (Math.abs(y - pressY) > 5) listMoved = true;
+                      int rows = (int) ((dragY - y) / 20);
+                      if (rows != 0) { scroll += rows; dragY -= rows * 20; }
+                  }
                   return true;
               }
 
               @Override
               public boolean mouseReleased(MouseButtonEvent e) {
-                  drag = -1;
+                  if (drag != null) { drag.end().run(); drag = null; }
+                  else if (listPress && !listMoved) press(e.x() / scale - left, e.y() / scale - top);
+                  listPress = false;
                   return true;
               }
 
               @Override
               public boolean mouseScrolled(double mx, double my, double sx, double sy) {
-                  move(sy > 0 ? -1 : 1);
+                  if (tab == 1) scroll += sy > 0 ? -1 : 1;
                   return true;
               }
 
