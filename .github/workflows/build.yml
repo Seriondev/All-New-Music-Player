@@ -21,13 +21,17 @@ jobs:
           mkdir -p "$(dirname 'build.gradle')"
           cat > 'build.gradle' <<'VZEOF'
           plugins { id 'fabric-loom' version '1.11-SNAPSHOT' }
-          version = '1.2.1'
-          repositories { mavenCentral() }
+          version = '1.3.0'
+          repositories {
+              mavenCentral()
+              maven { url = 'https://maven.maxhenkel.de/repository/public' }
+          }
           dependencies {
               minecraft 'com.mojang:minecraft:1.21.10'
               mappings loom.officialMojangMappings()
               modImplementation 'net.fabricmc:fabric-loader:0.17.3'
               modImplementation 'net.fabricmc.fabric-api:fabric-api:0.138.4+1.21.10'
+              compileOnly 'de.maxhenkel.voicechat:voicechat-api:2.6.0'
               implementation 'javazoom:jlayer:1.0.1'
               include 'javazoom:jlayer:1.0.1'
           }
@@ -38,10 +42,10 @@ jobs:
           {
             "schemaVersion": 1,
             "id": "vizkomusic",
-            "version": "1.2.1",
+            "version": "1.3.0",
             "name": "Vizko Music",
             "environment": "client",
-            "entrypoints": { "client": ["vizko.music.Main"] },
+            "entrypoints": { "client": ["vizko.music.Main"], "voicechat": ["vizko.music.VoicePlugin"] },
             "depends": { "minecraft": "1.21.10", "fabricloader": ">=0.17.0", "fabric-api": "*" }
           }
           VZEOF
@@ -122,6 +126,13 @@ jobs:
               public volatile float position, duration;
               public final Set<String> favorites = java.util.concurrent.ConcurrentHashMap.newKeySet();
               public volatile boolean favOnly;
+              public volatile boolean voiceOn;
+              public volatile float voiceVolume = 0.5f;
+              public final java.util.concurrent.ArrayBlockingQueue<short[]> voiceQueue =
+                      new java.util.concurrent.ArrayBlockingQueue<>(100); // maks 2 detik
+              private final short[] frame = new short[960];
+              private int frameFill;
+              private double resamplePos;
               private volatile float startAt;
               private final Deque<Path> history = new ArrayDeque<>();
 
@@ -152,6 +163,8 @@ jobs:
                       volume = Float.parseFloat(p.getProperty("volume", "0.7"));
                       shuffle = Boolean.parseBoolean(p.getProperty("shuffle"));
                       loop = Integer.parseInt(p.getProperty("loop", "1"));
+                      voiceOn = Boolean.parseBoolean(p.getProperty("voiceOn"));
+                      voiceVolume = Float.parseFloat(p.getProperty("voiceVolume", "0.5"));
                       for (String f : p.getProperty("fav", "").split("/")) if (!f.isEmpty()) favorites.add(f);
                       for (int i = 0; i < 5; i++) eq[i] = Float.parseFloat(p.getProperty("eq" + i, "0"));
                   } catch (Exception ignored) {}
@@ -163,6 +176,8 @@ jobs:
                   p.setProperty("volume", "" + volume);
                   p.setProperty("shuffle", "" + shuffle);
                   p.setProperty("loop", "" + loop);
+                  p.setProperty("voiceOn", "" + voiceOn);
+                  p.setProperty("voiceVolume", "" + voiceVolume);
                   p.setProperty("fav", String.join("/", favorites));
                   for (int i = 0; i < 5; i++) p.setProperty("eq" + i, "" + eq[i]);
                   try {
@@ -236,6 +251,7 @@ jobs:
 
               private void stream(Path path) throws Exception {
                   current = path; error = "";
+                  voiceQueue.clear(); frameFill = 0; resamplePos = 0;
                   for (float[] a : z) Arrays.fill(a, 0);
                   release();
                   source = AL10.alGenSources();
@@ -299,6 +315,7 @@ jobs:
                               }
                               if (pcm.size == 0) break;
                               equalize(pcm, rate, channels);
+                              feedVoice(pcm, rate, channels);
                               ShortBuffer nb = MemoryUtil.memAllocShort(pcm.size);
                               nb.put(pcm.data, 0, pcm.size).flip();
                               int buf = free.poll();
@@ -332,6 +349,23 @@ jobs:
                       AL10.alDeleteBuffers(buffers);
                   }
                   buffers = null;
+              }
+
+              // ubah ke 48 kHz mono, potong jadi frame 20 ms
+              private void feedVoice(ShortArray pcm, int rate, int channels) {
+                  if (!voiceOn) { voiceQueue.clear(); frameFill = 0; return; }
+                  int samples = pcm.size / channels;
+                  double step = rate / 48000.0;
+                  for (; resamplePos < samples; resamplePos += step) {
+                      int i = (int) resamplePos * channels;
+                      frame[frameFill++] = channels == 1 ? pcm.data[i] : (short) ((pcm.data[i] + pcm.data[i + 1]) / 2);
+                      if (frameFill == 960) {
+                          if (voiceQueue.remainingCapacity() == 0) voiceQueue.poll();
+                          voiceQueue.offer(frame.clone());
+                          frameFill = 0;
+                      }
+                  }
+                  resamplePos -= samples;
               }
 
               private void equalize(ShortArray pcm, int rate, int channels) {
@@ -391,7 +425,7 @@ jobs:
               private static final int W = 240, H = 220, ROW = 20;
               private static final int SURFACE = 0xEE141218, CONTAINER = 0xFF2B2930, PRIMARY = 0xFFD0BCFF,
                       ON_PRIMARY = 0xFF381E72, TONAL = 0xFF4A4458, TEXT = 0xFFE6E0E9, SUB = 0xFFCAC4D0;
-              private static final String[] TABS = {"Player", "Musik", "Favorit", "EQ", "Credit"};
+              private static final String[] TABS = {"Player", "Musik", "Favorit", "EQ", "Voice", "Credit"};
 
               private record Hit(int x, int y, int w, int h, Runnable action) {}
               private record Drag(int x, int w, DoubleConsumer move, Runnable end) {}
@@ -497,6 +531,7 @@ jobs:
                   if (which == 0) playerPage(g);
                   else if (which == 1 || which == 2) listPage(g, which);
                   else if (which == 3) eqPage(g);
+                  else if (which == 4) voicePage(g);
                   else creditPage(g);
               }
 
@@ -634,10 +669,28 @@ jobs:
                   button(g, "Reset", 90, 166, 60, 18, false, () -> Arrays.fill(p.eq, 0f));
               }
 
+              private void voicePage(GuiGraphics g) {
+                  boolean installed = net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("voicechat");
+                  round(g, 12, 32, W - 24, 62, 12, CONTAINER);
+                  text(g, "Kirim ke voice chat", 22, 44, TEXT);
+                  text(g, !installed ? "Simple Voice Chat tidak ada"
+                          : p.voiceOn ? "Pemain lain bisa dengar" : "Cuma kamu yang dengar", 22, 74, SUB);
+                  // switch Material 3
+                  round(g, 180, 38, 36, 20, 10, p.voiceOn ? PRIMARY : TONAL);
+                  if (p.voiceOn) round(g, 198, 40, 16, 16, 8, ON_PRIMARY);
+                  else round(g, 184, 42, 12, 12, 6, SUB);
+                  hits.add(new Hit(12, 32, W - 24, 62, () -> {
+                      if (installed) { p.voiceOn = !p.voiceOn; if (!p.voiceOn) p.voiceQueue.clear(); p.save(); }
+                  }));
+                  text(g, "Volume ke pemain lain: " + Math.round(p.voiceVolume * 100) + "%", 14, 112, SUB);
+                  slider(g, "voice", 14, 130, W - 28, p.voiceVolume, v -> p.voiceVolume = (float) v, () -> {});
+                  center(g, "Tetap terkirim walau mic di-mute", 120, 160, SUB);
+              }
+
               private void creditPage(GuiGraphics g) {
                   round(g, 16, 32, W - 32, 140, 14, CONTAINER);
                   center(g, "Vizko Music", 120, 48, PRIMARY);
-                  center(g, "Versi 1.2.1", 120, 62, SUB);
+                  center(g, "Versi 1.3.0", 120, 62, SUB);
                   center(g, "Dibuat oleh", 120, 88, SUB);
                   center(g, "Vizko Vico", 120, 101, TEXT);
                   center(g, "Dibantu Claude (Anthropic)", 120, 126, SUB);
@@ -679,12 +732,12 @@ jobs:
                   g.disableScissor();
 
                   round(g, 6, 189, W - 12, 27, 10, CONTAINER);
-                  int slot = (W - 12) / 5;
+                  int slot = (W - 12) / 6;
                   float target = 6 + tab * slot;
                   if (indicator < 0) indicator = target;
                   indicator += (target - indicator) * Math.min(1f, dt * 0.6f);
-                  round(g, Math.round(indicator) + 2, 193, slot - 4, 19, 9, TONAL);
-                  for (int i = 0; i < 5; i++) {
+                  round(g, Math.round(indicator), 193, slot, 19, 9, TONAL);
+                  for (int i = 0; i < 6; i++) {
                       int n = i;
                       center(g, TABS[i], 6 + i * slot + slot / 2, 199, i == tab ? PRIMARY : SUB);
                       hits.add(new Hit(6 + i * slot, 189, slot, 27, () -> {
@@ -790,9 +843,38 @@ jobs:
               public boolean isPauseScreen() { return false; }
           }
           VZEOF
+          mkdir -p "$(dirname 'src/main/java/vizko/music/VoicePlugin.java')"
+          cat > 'src/main/java/vizko/music/VoicePlugin.java' <<'VZEOF'
+          package vizko.music;
+
+          import de.maxhenkel.voicechat.api.VoicechatPlugin;
+          import de.maxhenkel.voicechat.api.events.EventRegistration;
+          import de.maxhenkel.voicechat.api.events.MergeClientSoundEvent;
+
+          public class VoicePlugin implements VoicechatPlugin {
+              @Override
+              public String getPluginId() { return "vizkomusic"; }
+
+              @Override
+              public void registerEvents(EventRegistration registration) {
+                  registration.registerEvent(MergeClientSoundEvent.class, this::merge);
+              }
+
+              // tetap dipanggil walau mic mute / tidak bicara
+              private void merge(MergeClientSoundEvent event) {
+                  Player p = Player.INSTANCE;
+                  if (!p.voiceOn || p.paused || p.current == null) return;
+                  short[] frame = p.voiceQueue.poll();
+                  if (frame == null) return;
+                  float v = p.voiceVolume;
+                  for (int i = 0; i < frame.length; i++) frame[i] = (short) (frame[i] * v);
+                  event.mergeAudio(frame);
+              }
+          }
+          VZEOF
       - name: Build
         run: gradle build --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: vizkomusic-v1.2.1
+          name: vizkomusic-v1.3.0
           path: build/libs/*.jar
