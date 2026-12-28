@@ -21,7 +21,7 @@ jobs:
           mkdir -p "$(dirname 'build.gradle')"
           cat > 'build.gradle' <<'VZEOF'
           plugins { id 'fabric-loom' version '1.11-SNAPSHOT' }
-          version = '1.2.0'
+          version = '1.2.1'
           repositories { mavenCentral() }
           dependencies {
               minecraft 'com.mojang:minecraft:1.21.10'
@@ -38,7 +38,7 @@ jobs:
           {
             "schemaVersion": 1,
             "id": "vizkomusic",
-            "version": "1.2.0",
+            "version": "1.2.1",
             "name": "Vizko Music",
             "environment": "client",
             "entrypoints": { "client": ["vizko.music.Main"] },
@@ -389,7 +389,7 @@ jobs:
 
           public class MusicScreen extends Screen {
               private static final int W = 240, H = 220, ROW = 20;
-              private static final int SURFACE = 0xFF141218, CONTAINER = 0xFF2B2930, PRIMARY = 0xFFD0BCFF,
+              private static final int SURFACE = 0xEE141218, CONTAINER = 0xFF2B2930, PRIMARY = 0xFFD0BCFF,
                       ON_PRIMARY = 0xFF381E72, TONAL = 0xFF4A4458, TEXT = 0xFFE6E0E9, SUB = 0xFFCAC4D0;
               private static final String[] TABS = {"Player", "Musik", "Favorit", "EQ", "Credit"};
 
@@ -431,7 +431,13 @@ jobs:
 
               @Override
               public void renderBackground(GuiGraphics g, int mx, int my, float dt) {
-                  g.fill(0, 0, width, height, 0x99000000);
+                  if (minecraft.level == null) {
+                      // di main menu: tampilkan panorama dan menu di belakang
+                      renderPanorama(g, dt);
+                      if (parent != null) parent.render(g, -1, -1, dt);
+                      g.nextStratum();
+                  }
+                  g.fill(0, 0, width, height, 0x66000000);
               }
 
               private static float ease(long since, float ms) {
@@ -574,8 +580,15 @@ jobs:
                   } else text(g, songs.size() + " lagu favorit", 10, 28, SUB);
 
                   float max = Math.max(0, songs.size() * ROW - 141);
-                  target[which] = Math.max(0, Math.min(max, target[which]));
-                  scroll[which] += (target[which] - scroll[which]) * (1 - (float) Math.exp(-frame * 14));
+                  // efek mentok: boleh lewat batas sedikit, lalu mantul balik
+                  target[which] = Math.max(-70, Math.min(max + 70, target[which]));
+                  float edge = Math.max(0, Math.min(max, target[which]));
+                  if (listPress && tab == which) {
+                      scroll[which] = edge + (target[which] - edge) * 0.4f;
+                  } else {
+                      target[which] += (edge - target[which]) * (1 - (float) Math.exp(-frame * 9));
+                      scroll[which] += (target[which] - scroll[which]) * (1 - (float) Math.exp(-frame * 16));
+                  }
                   float off = scroll[which];
 
                   if (songs.isEmpty()) center(g, which == 2 ? "Tap bintang di daftar Musik"
@@ -584,7 +597,7 @@ jobs:
                   g.enableScissor(left, top + 45, left + W, top + 186);
                   g.pose().pushMatrix();
                   g.pose().translate(0, -(off - (int) off));
-                  for (int i = (int) off / ROW; i < songs.size(); i++) {
+                  for (int i = Math.max(0, (int) off / ROW); i < songs.size(); i++) {
                       Path s = songs.get(i);
                       int y = 45 + i * ROW - (int) off;
                       if (y >= 186) break;
@@ -605,7 +618,7 @@ jobs:
                   g.disableScissor();
                   if (max > 0) {
                       int bar = Math.max(14, (int) (141 * 141 / (max + 141)));
-                      round(g, W - 8, 45 + (int) ((141 - bar) * off / max), 3, bar, 1, PRIMARY);
+                      round(g, W - 8, 45 + (int) ((141 - bar) * Math.max(0, Math.min(max, off)) / max), 3, bar, 1, PRIMARY);
                   }
               }
 
@@ -624,7 +637,7 @@ jobs:
               private void creditPage(GuiGraphics g) {
                   round(g, 16, 32, W - 32, 140, 14, CONTAINER);
                   center(g, "Vizko Music", 120, 48, PRIMARY);
-                  center(g, "Versi 1.2.0", 120, 62, SUB);
+                  center(g, "Versi 1.2.1", 120, 62, SUB);
                   center(g, "Dibuat oleh", 120, 88, SUB);
                   center(g, "Vizko Vico", 120, 101, TEXT);
                   center(g, "Dibantu Claude (Anthropic)", 120, 126, SUB);
@@ -729,7 +742,6 @@ jobs:
                       dragY = y;
                       velocity = delta;
                       target[tab] += delta;
-                      scroll[tab] = target[tab];
                   }
                   return true;
               }
@@ -782,5 +794,5 @@ jobs:
         run: gradle build --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: vizkomusic-v1.2.0
+          name: vizkomusic-v1.2.1
           path: build/libs/*.jar
