@@ -21,7 +21,7 @@ jobs:
           mkdir -p "$(dirname 'build.gradle')"
           cat > 'build.gradle' <<'VZEOF'
           plugins { id 'fabric-loom' version '1.11-SNAPSHOT' }
-          version = '1.4.1'
+          version = '1.6.0'
           repositories {
               mavenCentral()
               maven { url = 'https://maven.maxhenkel.de/repository/public' }
@@ -42,7 +42,7 @@ jobs:
           {
             "schemaVersion": 1,
             "id": "vizkomusic",
-            "version": "1.4.1",
+            "version": "1.6.0",
             "name": "Vizko Music",
             "environment": "client",
             "entrypoints": { "client": ["vizko.music.Main"], "voicechat": ["vizko.music.VoicePlugin"] },
@@ -84,6 +84,7 @@ jobs:
 
                   // di dalam game
                   ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+                      Lyrics.update();
                       while (KEY.consumeClick()) if (mc.screen == null) mc.setScreen(new MusicScreen(null));
                   });
                   // di main menu / GUI apa pun
@@ -126,6 +127,9 @@ jobs:
               public volatile float position, duration;
               public final Set<String> favorites = java.util.concurrent.ConcurrentHashMap.newKeySet();
               public volatile boolean favOnly;
+              public volatile String playlist;
+              public volatile Path durationOf;
+              public final Map<String, LinkedHashSet<String>> playlists = new LinkedHashMap<>();
               public volatile boolean voiceOn;
               public volatile float voiceVolume = 0.5f;
               public final java.util.concurrent.ArrayBlockingQueue<short[]> voiceQueue =
@@ -168,7 +172,25 @@ jobs:
                       for (String f : p.getProperty("fav", "").split("/")) if (!f.isEmpty()) favorites.add(f);
                       for (int i = 0; i < 5; i++) eq[i] = Float.parseFloat(p.getProperty("eq" + i, "0"));
                   } catch (Exception ignored) {}
+                  try (var in = Files.newBufferedReader(config().resolveSibling("vizkomusic-playlists.properties"))) {
+                      Properties p = new Properties();
+                      p.load(in);
+                      for (String n : p.stringPropertyNames().stream().sorted().toList())
+                          playlists.put(n, new LinkedHashSet<>(Arrays.stream(p.getProperty(n).split("/"))
+                                  .filter(x -> !x.isEmpty()).toList()));
+                  } catch (Exception ignored) {}
                   scan();
+              }
+
+              public void savePlaylists() {
+                  Properties p = new Properties();
+                  playlists.forEach((n, v) -> p.setProperty(n, String.join("/", v)));
+                  try {
+                      Files.createDirectories(config().getParent());
+                      try (var out = Files.newBufferedWriter(config().resolveSibling("vizkomusic-playlists.properties"))) {
+                          p.store(out, null);
+                      }
+                  } catch (IOException ignored) {}
               }
 
               public void save() {
@@ -187,7 +209,7 @@ jobs:
               }
 
               public void play(Path p) {
-                  if (current != null && !Online.isOnline(current)) history.push(current);
+                  if (current != null) history.push(current);
                   stopRequest = false; paused = false; startAt = 0; position = 0; request = p;
               }
               public boolean isFavorite(Path p) { return favorites.contains(p.getFileName().toString()); }
@@ -211,14 +233,17 @@ jobs:
               }
               public void next() { Path n = pick(true); if (n != null) play(n); }
               public void previous() {
-                  if (current != null && Online.isOnline(current)) { Online.step(-1); return; }
                   Path p = history.poll();
                   if (p != null) { stopRequest = false; paused = false; startAt = 0; request = p; }
               }
 
               private Path pick(boolean manual) {
-                  if (current != null && Online.isOnline(current)) { Online.step(1); return null; }
                   List<Path> list = songs;
+                  Set<String> pl = playlist == null ? null : playlists.get(playlist);
+                  if (pl != null) {
+                      List<Path> only = list.stream().filter(x -> pl.contains(x.getFileName().toString())).toList();
+                      if (!only.isEmpty()) list = only;
+                  }
                   if (favOnly) {
                       List<Path> fav = list.stream().filter(this::isFavorite).toList();
                       if (!fav.isEmpty()) list = fav;
@@ -270,6 +295,7 @@ jobs:
                       while ((h = bits.readFrame()) != null) { total += seconds(h); bits.closeFrame(); }
                   }
                   duration = total;
+                  durationOf = path;
                   float played = startAt;
                   startAt = 0;
                   position = played;
@@ -338,7 +364,7 @@ jobs:
                   if (!interrupted_()) {
                       Path n = loop == 2 ? path : pick(false);
                       if (n == null) current = null;
-                      else { if (!n.equals(path) && !Online.isOnline(path)) history.push(path); request = n; }
+                      else { if (!n.equals(path)) history.push(path); request = n; }
                   }
               }
 
@@ -418,6 +444,9 @@ jobs:
           import net.minecraft.client.input.KeyEvent;
           import net.minecraft.client.input.MouseButtonEvent;
           import net.minecraft.network.chat.Component;
+          import net.minecraft.network.chat.FontDescription;
+          import net.minecraft.network.chat.Style;
+          import net.minecraft.resources.ResourceLocation;
 
           import java.nio.file.Path;
           import java.util.*;
@@ -427,7 +456,13 @@ jobs:
               private static final int W = 240, H = 220, ROW = 20;
               private static final int SURFACE = 0xEE141218, CONTAINER = 0xFF2B2930, PRIMARY = 0xFFD0BCFF,
                       ON_PRIMARY = 0xFF381E72, TONAL = 0xFF4A4458, TEXT = 0xFFE6E0E9, SUB = 0xFFCAC4D0;
-              private static final String[] TABS = {"Player", "Musik", "Favorit", "EQ", "Voice", "Online"};
+              private static final String[] TABS = {"Player", "Musik", "Fav", "EQ", "Voice", "Playlist"};
+
+              private static final Style UI = Style.EMPTY.withFont(
+                      new FontDescription.Resource(ResourceLocation.fromNamespaceAndPath("vizkomusic", "ui")));
+
+              private static Component ui(String s) { return Component.literal(s).withStyle(UI); }
+              private int width(String s) { return font.width(ui(s)); }
 
               private record Hit(int x, int y, int w, int h, Runnable action) {}
               private record Drag(int x, int w, DoubleConsumer move, Runnable end) {}
@@ -439,10 +474,15 @@ jobs:
               private final Map<String, int[]> sliderBounds = new HashMap<>();
               private Drag drag;
               private static int tab;
-              private int oldTab, left, top, onlineFirst;
-              private final float[] scroll = new float[3], target = new float[3];
-              private String onlineQuery = "";
-              private boolean onlineFocus;
+              private int oldTab, left, top;
+              private final float[] scroll = new float[5], target = new float[5];
+              private float lyricShift;
+              private long manualUntil, lineAt;
+              private int lastLine = -1;
+              private int view;
+              private String open, newName = "", pickName = "";
+              private boolean nameFocus, confirmDelete;
+              private long viewAt, pickAt;
               private float velocity, frame;
               private long lastFrame = System.nanoTime(), searchAt, popAt, flyAt;
               private boolean searching, focused;
@@ -497,14 +537,15 @@ jobs:
               }
 
               private void text(GuiGraphics g, String s, int x, int y, int color) {
-                  g.drawString(font, s, left + x, top + y, color, false);
+                  g.drawString(font, ui(s), left + x, top + y, color, false);
               }
 
               private void center(GuiGraphics g, String s, int x, int y, int color) {
-                  text(g, s, x - font.width(s) / 2, y, color);
+                  text(g, s, x - width(s) / 2, y, color);
               }
 
-              private String fit(String s, int w) { return font.plainSubstrByWidth(s, w); }
+              private String fit(String s, int w) { while (!s.isEmpty() && width(s) > w) s = s.substring(0, s.length() - 1);
+                  return s; }
 
               private static String name(Path path) {
                   String n = path.getFileName().toString();
@@ -536,7 +577,8 @@ jobs:
                   else if (which == 1 || which == 2) listPage(g, which);
                   else if (which == 3) eqPage(g);
                   else if (which == 4) voicePage(g);
-                  else if (which == 5) onlinePage(g);
+                  else if (which == 5) playlistPage(g);
+                  else if (which == 7) lyricsPage(g);
                   else creditPage(g);
               }
 
@@ -546,7 +588,7 @@ jobs:
                   g.pose().pushMatrix();
                   g.pose().translate(left + 120, top + 54);
                   g.pose().scale(3, 3);
-                  g.drawString(font, "\u266B", -font.width("\u266B") / 2, -4, PRIMARY, false);
+                  g.drawString(font, ui("\u266B"), -width("\u266B") / 2, -4, PRIMARY, false);
                   g.pose().popMatrix();
                   String title = !p.error.isEmpty() ? p.error : c == null ? "Belum ada lagu diputar" : name(c);
                   center(g, fit(title, W - 24), 120, 90, TEXT);
@@ -558,7 +600,7 @@ jobs:
                           () -> { if (seekPreview >= 0 && p.duration > 0) p.seek(seekPreview * p.duration); seekPreview = -1; });
                   text(g, time(pos), 14, 116, SUB);
                   String end = time(dur);
-                  text(g, end, W - 14 - font.width(end), 116, SUB);
+                  text(g, end, W - 14 - width(end), 116, SUB);
 
                   button(g, "Acak", 8, 131, 36, 20, p.shuffle, () -> p.shuffle = !p.shuffle);
                   button(g, "Stop", 48, 131, 28, 20, false, p::stopMusic);
@@ -584,7 +626,7 @@ jobs:
                   g.pose().pushMatrix();
                   g.pose().translate(left + cx, top + cy);
                   g.pose().scale(size, size);
-                  g.drawString(font, c, -font.width(c) / 2, -4, on ? 0xFFFFD54F : SUB, false);
+                  g.drawString(font, ui(c), -width(c) / 2, -4, on ? 0xFFFFD54F : SUB, false);
                   g.pose().popMatrix();
               }
 
@@ -603,7 +645,7 @@ jobs:
                       if (searching) {
                           String cursor = focused && System.currentTimeMillis() / 500 % 2 == 0 ? "_" : "";
                           String shown = query.isEmpty() ? "Ketik judul..." : query;
-                          while (font.width(shown) > w - 32) shown = shown.substring(1);
+                          while (width(shown) > w - 32) shown = shown.substring(1);
                           text(g, shown + cursor, x + 10, 28, query.isEmpty() ? SUB : TEXT);
                           center(g, "x", x + w - 10, 28, TEXT);
                           hits.add(new Hit(x + w - 20, 24, 20, 16, () -> {
@@ -620,16 +662,7 @@ jobs:
                   } else text(g, songs.size() + " lagu favorit", 10, 28, SUB);
 
                   float max = Math.max(0, songs.size() * ROW - 141);
-                  // efek mentok: boleh lewat batas sedikit, lalu mantul balik
-                  target[which] = Math.max(-70, Math.min(max + 70, target[which]));
-                  float edge = Math.max(0, Math.min(max, target[which]));
-                  if (listPress && tab == which) {
-                      scroll[which] = edge + (target[which] - edge) * 0.4f;
-                  } else {
-                      target[which] += (edge - target[which]) * (1 - (float) Math.exp(-frame * 9));
-                      scroll[which] += (target[which] - scroll[which]) * (1 - (float) Math.exp(-frame * 16));
-                  }
-                  float off = scroll[which];
+                  float off = smooth(which, max);
 
                   if (songs.isEmpty()) center(g, which == 2 ? "Tap bintang di daftar Musik"
                           : query.isEmpty() ? "Taruh file .mp3 di folder 'music'" : "Tidak ketemu", 120, 95, SUB);
@@ -652,7 +685,7 @@ jobs:
                           if (!fav) { flyX = W - 24; flyY = y + 9; flyAt = popAt; }
                           p.toggleFavorite(s);
                       }));
-                      hits.add(new Hit(8, y, W - 44, 18, () -> { p.favOnly = which == 2; p.play(s); }));
+                      hits.add(new Hit(8, y, W - 44, 18, () -> { p.favOnly = which == 2; p.playlist = null; p.play(s); }));
                   }
                   g.pose().popMatrix();
                   g.disableScissor();
@@ -660,6 +693,178 @@ jobs:
                       int bar = Math.max(14, (int) (141 * 141 / (max + 141)));
                       round(g, W - 8, 45 + (int) ((141 - bar) * Math.max(0, Math.min(max, off)) / max), 3, bar, 1, PRIMARY);
                   }
+              }
+
+              private float smooth(int i, float max) {
+                  target[i] = Math.max(-70, Math.min(max + 70, target[i]));
+                  float edge = Math.max(0, Math.min(max, target[i]));
+                  if (listPress && listIndex() == i) {
+                      scroll[i] = edge + (target[i] - edge) * 0.4f;
+                  } else {
+                      target[i] += (edge - target[i]) * (1 - (float) Math.exp(-frame * 9));
+                      scroll[i] += (target[i] - scroll[i]) * (1 - (float) Math.exp(-frame * 16));
+                  }
+                  return scroll[i];
+              }
+
+              private int listIndex() { return tab == 5 ? 3 : tab == 7 ? 4 : tab; }
+
+              private void lyricsPage(GuiGraphics g) {
+                  Lyrics.update();
+                  var lines = Lyrics.lines;
+                  if (lines.isEmpty()) {
+                      center(g, Lyrics.status, 120, 90, SUB);
+                      button(g, "Cari lagi", 85, 108, 70, 18, false, Lyrics::retry);
+                      return;
+                  }
+                  float now = p.position + lyricShift;
+                  int active = -1;
+                  if (Lyrics.synced)
+                      for (int i = 0; i < lines.size() && lines.get(i).time() <= now; i++) active = i;
+                  if (active != lastLine) { lastLine = active; lineAt = System.nanoTime(); }
+
+                  List<String> rows = new ArrayList<>();
+                  List<Integer> owner = new ArrayList<>();
+                  float height = 0, want = 0;
+                  List<Float> ys = new ArrayList<>();
+                  for (int i = 0; i < lines.size(); i++) {
+                      if (i == active) want = height - 55;
+                      for (var part : font.getSplitter().splitLines(lines.get(i).text(), 184,
+                              UI)) {
+                          rows.add(part.getString());
+                          owner.add(i);
+                          ys.add(height);
+                          height += 14;
+                      }
+                      height += 6;
+                  }
+                  if (Lyrics.synced && !listPress && System.currentTimeMillis() > manualUntil)
+                      target[4] += (Math.max(0, want) - target[4]) * (1 - (float) Math.exp(-frame * 6));
+                  float off = smooth(4, Math.max(0, height - 100));
+
+                  g.enableScissor(left, top + 24, left + W, top + 168);
+                  for (int i = 0; i < rows.size(); i++) {
+                      float y = 30 + ys.get(i) - off;
+                      if (y < 10 || y > 170) continue;
+                      int line = owner.get(i);
+                      boolean on = line == active;
+                      float size = on ? 1 + 0.18f * ease(lineAt, 250) : 1;
+                      g.pose().pushMatrix();
+                      g.pose().translate(left + 120, top + y + 4);
+                      g.pose().scale(size, size);
+                      int color = on ? PRIMARY : !Lyrics.synced ? TEXT : line < active ? 0xFF6F6A76 : SUB;
+                      g.drawString(font, ui(rows.get(i)), -width(rows.get(i)) / 2, -4, color, false);
+                      g.pose().popMatrix();
+                      if (Lyrics.synced && y >= 24 && y < 158) {
+                          float time = lines.get(line).time();
+                          hits.add(new Hit(8, (int) y - 2, W - 16, 13, () -> {
+                              p.seek(Math.max(0, time - lyricShift));
+                              manualUntil = 0;
+                          }));
+                      }
+                  }
+                  g.disableScissor();
+                  if (Lyrics.synced) {
+                      button(g, "-0.5s", 40, 171, 42, 14, false, () -> lyricShift -= 0.5f);
+                      center(g, "Sync " + lyricShift + "s", 120, 174, SUB);
+                      button(g, "+0.5s", 158, 171, 42, 14, false, () -> lyricShift += 0.5f);
+                  } else center(g, "Lirik tanpa timing", 120, 174, SUB);
+              }
+
+              private void go(int v) {
+                  view = v;
+                  viewAt = System.nanoTime();
+                  confirmDelete = false;
+                  nameFocus = false;
+                  scroll[3] = target[3] = velocity = 0;
+              }
+
+              private void create() {
+                  String n = newName.trim();
+                  for (int i = 1; n.isEmpty() || p.playlists.containsKey(n); i++) n = "Playlist " + i;
+                  p.playlists.put(n, new LinkedHashSet<>());
+                  p.savePlaylists();
+                  newName = "";
+                  open = n;
+                  go(1);
+              }
+
+              private void playlistPage(GuiGraphics g) {
+                  var set = open == null ? null : p.playlists.get(open);
+                  if (view != 0 && set == null) view = 0;
+                  g.pose().pushMatrix();
+                  g.pose().translate((1 - ease(viewAt, 280)) * 60, 0);
+                  List<String> names = new ArrayList<>(p.playlists.keySet());
+                  List<Path> songs = view == 0 ? List.of() : view == 2 ? p.songs
+                          : p.songs.stream().filter(x -> set.contains(x.getFileName().toString())).toList();
+                  if (view == 0) {
+                      round(g, 8, 24, 172, 16, 8, TONAL);
+                      String shown = newName.isEmpty() ? "Nama playlist..." : newName;
+                      while (width(shown) > 154) shown = shown.substring(1);
+                      text(g, shown + (nameFocus ? "_" : ""), 16, 28, newName.isEmpty() ? SUB : TEXT);
+                      hits.add(new Hit(8, 24, 172, 16, () -> nameFocus = true));
+                      button(g, "Buat", 184, 24, 48, 16, true, this::create);
+                  } else {
+                      button(g, "<", 8, 24, 20, 16, false, () -> go(view == 2 ? 1 : 0));
+                      text(g, fit(view == 2 ? "Pilih lagu" : open, 130), 34, 28, TEXT);
+                      if (view == 2) button(g, "Selesai", 180, 24, 52, 16, true, () -> go(1));
+                      else button(g, confirmDelete ? "Yakin?" : "Hapus", 184, 24, 48, 16, false, () -> {
+                          if (!confirmDelete) { confirmDelete = true; return; }
+                          p.playlists.remove(open);
+                          if (open.equals(p.playlist)) p.playlist = null;
+                          p.savePlaylists();
+                          go(0);
+                      });
+                  }
+                  int count = view == 0 ? names.size() : songs.size();
+                  float off = smooth(3, Math.max(0, count * ROW - 141));
+                  if (view == 1) hits.add(new Hit(W - 36, 158, 26, 26, () -> go(2)));
+                  if (count == 0) center(g, view == 0 ? "Belum ada playlist"
+                          : view == 1 ? "Kosong, tekan +" : "Folder musik kosong", 120, 95, SUB);
+
+                  g.enableScissor(left, top + 45, left + W, top + 186);
+                  for (int i = Math.max(0, (int) off / ROW); i < count; i++) {
+                      int y = 45 + i * ROW - (int) off;
+                      if (y >= 186) break;
+                      round(g, 8, y, W - 20, 18, 6, CONTAINER);
+                      if (view == 0) {
+                          String n = names.get(i);
+                          text(g, fit(n, W - 80), 15, y + 5, TEXT);
+                          String c = p.playlists.get(n).size() + " lagu";
+                          text(g, c, W - 18 - width(c), y + 5, SUB);
+                          hits.add(new Hit(8, y, W - 20, 18, () -> { open = n; go(1); }));
+                          continue;
+                      }
+                      Path song = songs.get(i);
+                      String file = song.getFileName().toString();
+                      boolean on = view == 1 ? song.equals(p.current) : set.contains(file);
+                      text(g, fit(name(song), W - 56), 15, y + 5, on ? PRIMARY : TEXT);
+                      if (view == 1) {
+                          hits.add(new Hit(8, y, W - 20, 18, () -> {
+                              p.favOnly = false;
+                              p.playlist = open;
+                              p.play(song);
+                          }));
+                          continue;
+                      }
+                      float t = file.equals(pickName) ? ease(pickAt, 320) : 1;
+                      int grow = Math.round((float) Math.sin(t * Math.PI) * 3);
+                      round(g, W - 30 - grow, y + 3 - grow, 12 + grow * 2, 12 + grow * 2, 3, on ? PRIMARY : TONAL);
+                      if (on) center(g, "✔", W - 24, y + 5, ON_PRIMARY);
+                      hits.add(new Hit(8, y, W - 20, 18, () -> {
+                          if (!set.remove(file)) set.add(file);
+                          pickName = file;
+                          pickAt = System.nanoTime();
+                          p.savePlaylists();
+                      }));
+                  }
+                  g.disableScissor();
+                  if (view == 1) {
+                      int grow = Math.round((float) Math.sin(ease(viewAt, 450) * Math.PI) * 3);
+                      round(g, W - 36 - grow, 158 - grow, 26 + grow * 2, 26 + grow * 2, 9, PRIMARY);
+                      center(g, "+", W - 23, 167, ON_PRIMARY);
+                  }
+                  g.pose().popMatrix();
               }
 
               private void eqPage(GuiGraphics g) {
@@ -692,53 +897,15 @@ jobs:
                   center(g, "Tetap terkirim walau mic di-mute", 120, 160, SUB);
               }
 
-              private void onlinePage(GuiGraphics g) {
-                  boolean noId = Online.clientId().isEmpty();
-                  round(g, 8, 24, 140, 16, 8, TONAL);
-                  String shown = onlineQuery.isEmpty() ? (noId ? "Client ID..." : "Cari di Jamendo") : onlineQuery;
-                  while (font.width(shown) > 122) shown = shown.substring(1);
-                  text(g, shown + (onlineFocus ? "_" : ""), 16, 28, onlineQuery.isEmpty() ? SUB : TEXT);
-                  hits.add(new Hit(8, 24, 140, 16, () -> onlineFocus = true));
-                  button(g, "Tempel", 152, 24, 42, 16, false, () -> {
-                      onlineQuery = minecraft.keyboardHandler.getClipboard().trim();
-                      onlineFocus = true;
-                  });
-                  button(g, noId ? "Simpan" : "Cari", 198, 24, 34, 16, true, this::submitOnline);
-                  if (noId) {
-                      center(g, "Daftar gratis di devportal.jamendo.com", 120, 70, TEXT);
-                      center(g, "lalu tempel Client ID di atas", 120, 84, SUB);
-                      return;
-                  }
-                  var list = Online.results;
-                  center(g, Online.status.isEmpty() && list.isEmpty() ? "Tekan Cari untuk lagu trending" : Online.status, 120, 45, SUB);
-                  for (int i = 0; i < 6 && i + onlineFirst < list.size(); i++) {
-                      int n = i + onlineFirst, y = 57 + i * 19;
-                      round(g, 8, y, W - 20, 17, 6, CONTAINER);
-                      text(g, fit(list.get(n).title(), W - 36), 15, y + 5, TEXT);
-                      hits.add(new Hit(8, y, W - 20, 17, () -> Online.play(n)));
-                  }
-                  button(g, "^", 70, 172, 46, 14, false, () -> onlineFirst = Math.max(0, onlineFirst - 6));
-                  button(g, "v", 124, 172, 46, 14, false, () -> { if (onlineFirst + 6 < Online.results.size()) onlineFirst += 6; });
-              }
-
-              private void submitOnline() {
-                  onlineFocus = false;
-                  onlineFirst = 0;
-                  if (Online.clientId().isEmpty()) {
-                      if (!onlineQuery.isBlank()) Online.saveClientId(onlineQuery);
-                      onlineQuery = "";
-                  } else Online.search(onlineQuery);
-              }
-
               private void creditPage(GuiGraphics g) {
                   round(g, 16, 32, W - 32, 140, 14, CONTAINER);
                   center(g, "Vizko Music", 120, 48, PRIMARY);
-                  center(g, "Versi 1.4.1", 120, 62, SUB);
+                  center(g, "Versi 1.6.0", 120, 62, SUB);
                   center(g, "Dibuat oleh", 120, 88, SUB);
                   center(g, "Vizko Vico", 120, 101, TEXT);
                   center(g, "Dibantu Claude (Anthropic)", 120, 126, SUB);
                   center(g, "Decoder MP3: JLayer, JavaZoom", 120, 141, SUB);
-                  center(g, "Musik online: Jamendo", 120, 155, SUB);
+                  center(g, "Lirik: LRCLIB", 120, 155, SUB);
               }
 
               @Override
@@ -756,6 +923,9 @@ jobs:
                   round(g, 0, 0, W, H, 14, SURFACE);
                   text(g, "Vizko Music", 12, 9, TEXT);
                   button(g, "x", W - 24, 4, 18, 16, false, this::onClose);
+                  button(g, "Lirik", W - 86, 4, 36, 16, tab == 7, () -> {
+                      if (tab != 7) { oldTab = tab; tab = 7; switched = System.nanoTime(); }
+                  });
                   button(g, "i", W - 46, 4, 18, 16, tab == 6, () -> {
                       if (tab != 6) { oldTab = tab; tab = 6; switched = System.nanoTime(); }
                   });
@@ -788,7 +958,7 @@ jobs:
                       int n = i;
                       center(g, TABS[i], 6 + i * slot + slot / 2, 199, i == tab ? PRIMARY : SUB);
                       hits.add(new Hit(6 + i * slot, 189, slot, 27, () -> {
-                          if (n != tab) { oldTab = tab; tab = n; focused = false; onlineFocus = false; velocity = 0; switched = System.nanoTime(); }
+                          if (n != tab) { oldTab = tab; tab = n; focused = false; nameFocus = false; velocity = 0; switched = System.nanoTime(); }
                       }));
                   }
                   float f = ease(flyAt, 550);
@@ -811,8 +981,8 @@ jobs:
                           return true;
                       }
                   }
-                  if ((tab == 1 || tab == 2) && y >= 45 && y < 186) {
-                      velocity = 0; target[tab] = scroll[tab];
+                  if ((tab == 1 || tab == 2 || tab == 5) && y >= 45 && y < 186 || tab == 7 && y >= 24 && y < 168) {
+                      velocity = 0; target[listIndex()] = scroll[listIndex()];
                       listPress = true; listMoved = false; pressY = dragY = y;
                       return true;
                   }
@@ -838,10 +1008,11 @@ jobs:
                   if (drag != null) slide(x);
                   else if (listPress) {
                       if (Math.abs(y - pressY) > 5) listMoved = true;
+                      if (tab == 7 && listMoved) manualUntil = System.currentTimeMillis() + 3000;
                       float delta = (float) (dragY - y);
                       dragY = y;
                       velocity = delta;
-                      target[tab] += delta;
+                      target[listIndex()] += delta;
                   }
                   return true;
               }
@@ -850,24 +1021,25 @@ jobs:
               public boolean mouseReleased(MouseButtonEvent e) {
                   if (drag != null) { drag.end().run(); drag = null; }
                   else if (listPress && !listMoved) press(e.x() / scale - left, e.y() / scale - top);
-                  if (listPress && listMoved) target[tab] += velocity * 8;
+                  if (listPress && listMoved) target[listIndex()] += velocity * 8;
                   listPress = false;
                   return true;
               }
 
               @Override
               public boolean mouseScrolled(double mx, double my, double sx, double sy) {
-                  if (tab == 1 || tab == 2) target[tab] -= (float) sy * 30;
+                  if (tab == 7) manualUntil = System.currentTimeMillis() + 3000;
+                  if (tab == 1 || tab == 2 || tab == 5 || tab == 7) target[listIndex()] -= (float) sy * 30;
                   return true;
               }
 
               @Override
               public boolean keyPressed(KeyEvent e) {
                   if (Main.KEY.matches(e)) { onClose(); return true; }
-                  if (onlineFocus && tab == 5) {
-                      if (e.key() == 259 && !onlineQuery.isEmpty()) onlineQuery = onlineQuery.substring(0, onlineQuery.length() - 1);
-                      if (e.key() == 257) submitOnline();
-                      if (e.key() == 256) onlineFocus = false;
+                  if (nameFocus && tab == 5) {
+                      if (e.key() == 259 && !newName.isEmpty()) newName = newName.substring(0, newName.length() - 1);
+                      if (e.key() == 257) create();
+                      if (e.key() == 256) nameFocus = false;
                       return true;
                   }
                   if (focused) {
@@ -880,7 +1052,7 @@ jobs:
 
               @Override
               public boolean charTyped(net.minecraft.client.input.CharacterEvent e) {
-                  if (onlineFocus && tab == 5) { onlineQuery += e.codepointAsString(); return true; }
+                  if (nameFocus && tab == 5) { newName += e.codepointAsString(); return true; }
                   if (!focused) return false;
                   query += e.codepointAsString();
                   target[1] = 0;
@@ -926,16 +1098,11 @@ jobs:
               }
           }
           VZEOF
-          mkdir -p "$(dirname 'src/main/java/vizko/music/Online.java')"
-          cat > 'src/main/java/vizko/music/Online.java' <<'VZEOF'
+          mkdir -p "$(dirname 'src/main/java/vizko/music/Lyrics.java')"
+          cat > 'src/main/java/vizko/music/Lyrics.java' <<'VZEOF'
           package vizko.music;
 
-          import com.google.gson.JsonElement;
-          import com.google.gson.JsonObject;
-          import com.google.gson.JsonParser;
-          import net.minecraft.client.Minecraft;
-
-          import java.io.InputStream;
+          import com.google.gson.*;
           import java.net.URI;
           import java.net.URLEncoder;
           import java.net.http.*;
@@ -943,105 +1110,108 @@ jobs:
           import java.nio.file.*;
           import java.time.Duration;
           import java.util.*;
+          import java.util.regex.*;
 
-          // Jamendo API v3.0 (resmi)
-          public class Online {
-              public record Track(String title, String url) {}
-              public static volatile List<Track> results = List.of();
-              public static volatile String status = "";
-              private static volatile int index = -1, ticket = 0;
-              private static final HttpClient HTTP = HttpClient.newBuilder()
-                      .followRedirects(HttpClient.Redirect.NORMAL).connectTimeout(Duration.ofSeconds(15)).build();
+          public class Lyrics {
+              public record Line(float time, String text) {}
+              public static volatile List<Line> lines = List.of();
+              public static volatile boolean synced;
+              public static volatile String status = "Putar lagu dulu";
+              private static volatile Path song;
+              private static final Pattern STAMP = Pattern.compile("\\[(\\d+):(\\d+(?:\\.\\d+)?)\\]");
+              private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
 
-              private static Path config(String name) {
-                  return Minecraft.getInstance().gameDirectory.toPath().resolve("config").resolve(name);
+              public static void update() {
+                  Player p = Player.INSTANCE;
+                  Path c = p.current;
+                  if (c == null || c.equals(song) || !c.equals(p.durationOf)) return;
+                  song = c;
+                  lines = List.of();
+                  status = "Mencari lirik...";
+                  float duration = p.duration;
+                  Thread t = new Thread(() -> load(c, duration), "VizkoLyrics");
+                  t.setDaemon(true);
+                  t.start();
               }
-              private static Path cache() { return config("vizkomusic-cache"); }
-              public static boolean isOnline(Path p) { return p.startsWith(cache()); }
 
-              public static String clientId() {
-                  try { return Files.readString(config("vizkomusic-jamendo.txt")).trim(); }
-                  catch (Exception e) { return "fb681a13"; }
+              public static void retry() { song = null; }
+
+              // buang embel-embel nama file hasil download
+              private static String clean(String n) {
+                  return n.substring(0, n.length() - 4)
+                          .replaceAll("(?i)y2mate(\\.com)?|\\d{2,3} ?kbps", " ")
+                          .replaceAll("\\([^)]*\\)|\\[[^\\]]*\\]", " ")
+                          .replaceAll("(?i)official|music video|lyrics?( video)?|audio", " ")
+                          .replaceAll("[_|\\-]+", " ").replaceAll("\\s+", " ").trim();
               }
-              public static void saveClientId(String id) {
+
+              private static void load(Path c, float duration) {
                   try {
-                      Files.createDirectories(config("x").getParent());
-                      Files.writeString(config("vizkomusic-jamendo.txt"), id.trim());
-                      status = "Client ID tersimpan";
-                  } catch (Exception e) { status = "Gagal simpan ID"; }
+                      String name = c.getFileName().toString();
+                      Path local = c.resolveSibling(name.substring(0, name.length() - 4) + ".lrc");
+                      if (Files.exists(local)) { show(c, Files.readString(local), null); return; }
+                      var request = HttpRequest.newBuilder(URI.create("https://lrclib.net/api/search?q="
+                                      + URLEncoder.encode(clean(name), StandardCharsets.UTF_8)))
+                              .header("User-Agent", "VizkoMusic/1.6.0").timeout(Duration.ofSeconds(20)).build();
+                      var response = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+                      JsonObject best = null;
+                      double score = Double.MAX_VALUE;
+                      for (JsonElement el : JsonParser.parseString(response.body()).getAsJsonArray()) {
+                          JsonObject o = el.getAsJsonObject();
+                          if (string(o, "syncedLyrics") == null && string(o, "plainLyrics") == null) continue;
+                          double d = o.has("duration") && !o.get("duration").isJsonNull()
+                                  ? Math.abs(o.get("duration").getAsDouble() - duration) : 500;
+                          if (string(o, "syncedLyrics") == null) d += 1000;
+                          if (d < score) { score = d; best = o; }
+                      }
+                      if (best == null) { if (c.equals(song)) status = "Lirik tidak ketemu"; return; }
+                      show(c, string(best, "syncedLyrics"), string(best, "plainLyrics"));
+                  } catch (Exception e) {
+                      if (c.equals(song)) status = "Gagal ambil lirik, cek internet";
+                  }
               }
 
-              private static HttpRequest get(String url) {
-                  return HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(60)).build();
+              private static String string(JsonObject o, String key) {
+                  return o.has(key) && !o.get(key).isJsonNull() ? o.get(key).getAsString() : null;
               }
 
-              public static void search(String query) {
-                  status = "Mencari...";
-                  String url = "https://api.jamendo.com/v3.0/tracks/?format=json&limit=30&audioformat=mp32&client_id="
-                          + URLEncoder.encode(clientId(), StandardCharsets.UTF_8)
-                          + (query.isBlank() ? "&order=popularity_week"
-                          : "&search=" + URLEncoder.encode(query, StandardCharsets.UTF_8));
-                  new Thread(() -> {
-                      try {
-                          JsonObject root = JsonParser.parseString(
-                                  HTTP.send(get(url), HttpResponse.BodyHandlers.ofString()).body()).getAsJsonObject();
-                          JsonObject head = root.getAsJsonObject("headers");
-                          if (!head.get("status").getAsString().equals("success")) {
-                              status = "Ditolak, cek Client ID";
-                              return;
-                          }
-                          List<Track> list = new ArrayList<>();
-                          for (JsonElement el : root.getAsJsonArray("results")) {
-                              JsonObject o = el.getAsJsonObject();
-                              list.add(new Track(o.get("artist_name").getAsString() + " - " + o.get("name").getAsString(),
-                                      o.get("audio").getAsString()));
-                          }
-                          results = list;
-                          index = -1;
-                          status = list.isEmpty() ? "Tidak ketemu" : "";
-                      } catch (Exception e) { status = "Gagal, cek internet"; }
-                  }).start();
-              }
-
-              public static void step(int d) {
-                  int size = results.size();
-                  if (size > 0) play(Math.floorMod(Player.INSTANCE.shuffle
-                          ? new Random().nextInt(size) : index + d, size));
-              }
-
-              public static void play(int i) {
-                  List<Track> list = results;
-                  if (i < 0 || i >= list.size()) return;
-                  index = i;
-                  int mine = ++ticket;
-                  Track t = list.get(i);
-                  status = "Memuat lagu...";
-                  new Thread(() -> {
-                      try {
-                          Files.createDirectories(cache());
-                          // hapus cache lama
-                          try (var old = Files.list(cache())) {
-                              for (Path f : old.toList()) if (!f.equals(Player.INSTANCE.current)) Files.deleteIfExists(f);
-                          }
-                          String safe = t.title().replaceAll("[\\\\/:*?\"<>|]", "_");
-                          if (safe.length() > 60) safe = safe.substring(0, 60);
-                          Path file = cache().resolve(safe + ".mp3");
-                          Path part = cache().resolve(mine + ".part");
-                          try (InputStream in = HTTP.send(get(t.url()), HttpResponse.BodyHandlers.ofInputStream()).body()) {
-                              Files.copy(in, part, StandardCopyOption.REPLACE_EXISTING);
-                          }
-                          if (mine != ticket) return;
-                          Files.move(part, file, StandardCopyOption.REPLACE_EXISTING);
-                          status = "";
-                          Player.INSTANCE.play(file);
-                      } catch (Exception e) { status = "Gagal memuat lagu"; }
-                  }).start();
+              private static void show(Path c, String lrc, String plain) {
+                  List<Line> list = new ArrayList<>();
+                  if (lrc != null) for (String row : lrc.split("\\R")) {
+                      Matcher m = STAMP.matcher(row);
+                      if (!m.find()) continue;
+                      float time = Integer.parseInt(m.group(1)) * 60 + Float.parseFloat(m.group(2));
+                      String text = STAMP.matcher(row).replaceAll("").trim();
+                      list.add(new Line(time, text.isEmpty() ? "\u266B" : text));
+                  }
+                  boolean timed = !list.isEmpty();
+                  String raw = plain != null ? plain : lrc;
+                  if (!timed && raw != null) for (String row : raw.split("\\R")) list.add(new Line(0, row));
+                  if (!c.equals(song)) return;
+                  synced = timed;
+                  lines = list;
+                  status = list.isEmpty() ? "Lirik tidak ketemu" : "";
               }
           }
           VZEOF
+          mkdir -p "$(dirname 'src/main/resources/assets/vizkomusic/font/ui.json')"
+          cat > 'src/main/resources/assets/vizkomusic/font/ui.json' <<'VZEOF'
+          {
+            "providers": [
+              { "type": "ttf", "file": "vizkomusic:poppins.ttf", "size": 8.5, "oversample": 6.0 },
+              { "type": "reference", "id": "minecraft:default" }
+            ]
+          }
+          VZEOF
+      - name: Ambil font Poppins
+        run: |
+          mkdir -p src/main/resources/assets/vizkomusic/font
+          base=https://raw.githubusercontent.com/google/fonts/main/ofl/poppins
+          curl -fL $base/Poppins-Medium.ttf -o src/main/resources/assets/vizkomusic/font/poppins.ttf
+          curl -fL $base/OFL.txt -o src/main/resources/POPPINS-OFL.txt
       - name: Build
         run: gradle build --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: vizkomusic-v1.4.1
+          name: vizkomusic-v1.6.0
           path: build/libs/*.jar
