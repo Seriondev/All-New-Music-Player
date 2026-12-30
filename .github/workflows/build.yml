@@ -21,7 +21,7 @@ jobs:
           mkdir -p "$(dirname 'build.gradle')"
           cat > 'build.gradle' <<'VZEOF'
           plugins { id 'fabric-loom' version '1.11-SNAPSHOT' }
-          version = '1.9.0'
+          version = '1.10.0'
           repositories {
               mavenCentral()
               maven { url = 'https://maven.maxhenkel.de/repository/public' }
@@ -42,7 +42,7 @@ jobs:
           {
             "schemaVersion": 1,
             "id": "vizkomusic",
-            "version": "1.9.0",
+            "version": "1.10.0",
             "name": "Vizko Music",
             "environment": "client",
             "entrypoints": { "client": ["vizko.music.Main"], "voicechat": ["vizko.music.VoicePlugin"] },
@@ -848,6 +848,7 @@ jobs:
               private int listIndex() { return tab == 5 ? 3 : tab == 7 ? 4 : tab; }
 
               private float clock;
+              private Path shiftFor;
 
               private Component bold(String s) { return Component.literal(s).withStyle(UI.withBold(true)); }
 
@@ -885,7 +886,9 @@ jobs:
                   if (!p.paused) clock += frame;
                   if (Math.abs(p.position - clock) > 0.35f) clock = p.position;
                   else clock += (p.position - clock) * 0.08f;
-                  float now = clock + lyricShift;
+                  if (!java.util.Objects.equals(shiftFor, p.current)) { shiftFor = p.current; lyricShift = 0; }
+                  float shift = AutoSync.offset + lyricShift;
+                  float now = clock + shift;
                   int active = -1;
                   if (Lyrics.synced)
                       for (int i = 0; i < lines.size() && lines.get(i).time() <= now; i++) active = i;
@@ -956,7 +959,7 @@ jobs:
                       if (Lyrics.synced && y >= 28 && y < 160) {
                           float time = lines.get(line).time();
                           hits.add(new Hit(8, (int) y - 7, W - 16, 14, () -> {
-                              p.seek(Math.max(0, time - lyricShift));
+                              p.seek(Math.max(0, time - shift));
                               manualUntil = 0;
                           }));
                       }
@@ -966,7 +969,8 @@ jobs:
                       button(g, "-0.5s", 14, 171, 38, 14, false, () -> lyricShift -= 0.5f);
                       button(g, "+0.5s", 188, 171, 38, 14, false, () -> lyricShift += 0.5f);
                   }
-                  center(g, Lyrics.source + (Lyrics.synced ? "  " + lyricShift + "s" : ", tanpa timing"), 120, 174, SUB);
+                  center(g, Lyrics.synced ? AutoSync.state + "  " + String.format("%+.1fs", shift) : Lyrics.source + ", tanpa timing",
+                          120, 174, SUB);
               }
 
               private void go(int v) {
@@ -1095,7 +1099,7 @@ jobs:
               private void creditPage(GuiGraphics g) {
                   round(g, 16, 32, W - 32, 140, 14, CONTAINER);
                   center(g, "Vizko Music", 120, 48, PRIMARY);
-                  center(g, "Versi 1.9.0", 120, 62, SUB);
+                  center(g, "Versi 1.10.0", 120, 62, SUB);
                   center(g, "Dibuat oleh", 120, 88, SUB);
                   center(g, "Vizko Vico", 120, 101, TEXT);
                   center(g, "Dibantu Claude (Anthropic)", 120, 126, SUB);
@@ -1297,6 +1301,120 @@ jobs:
               }
           }
           VZEOF
+          mkdir -p src/main/java/vizko/music
+          cat > 'src/main/java/vizko/music/AutoSync.java' <<'VZEOF'
+          package vizko.music;
+
+          import javazoom.jl.decoder.*;
+          import java.io.*;
+          import java.nio.file.*;
+          import java.util.*;
+
+          // geser otomatis: cocokkan waktu lirik dengan bagian lagu yang terdengar vokal
+          public class AutoSync {
+              public static volatile float offset;
+              public static volatile String state = "";
+
+              public static void reset() { offset = 0; state = ""; }
+
+              public static void start(Path song, List<Lyrics.Line> lines) {
+                  state = "Menyamakan...";
+                  Thread t = new Thread(() -> {
+                      try {
+                          float shift = find(envelope(song), lines);
+                          if (!song.equals(Player.INSTANCE.current)) return;
+                          offset = -shift;
+                          state = shift == 0 ? "Pas" : "Auto";
+                      } catch (Throwable e) { state = "Auto gagal"; }
+                  }, "VizkoSync");
+                  t.setDaemon(true);
+                  t.setPriority(Thread.MIN_PRIORITY);
+                  t.start();
+              }
+
+              // kekuatan suara tengah (vokal) per 0.1 detik, dikurangi suara samping
+              private static float[] envelope(Path song) throws Exception {
+                  float[] out = new float[12000];
+                  int used = 0;
+                  try (InputStream in = new BufferedInputStream(Files.newInputStream(song))) {
+                      Bitstream bits = new Bitstream(in);
+                      Decoder decoder = new Decoder();
+                      float ml = 0, mh = 0, sl = 0, sh = 0, sum = 0;
+                      int count = 0;
+                      Header h;
+                      while (used < out.length && (h = bits.readFrame()) != null) {
+                          SampleBuffer buf = (SampleBuffer) decoder.decodeFrame(h, bits);
+                          short[] data = buf.getBuffer();
+                          int ch = buf.getChannelCount(), rate = buf.getSampleFrequency();
+                          float a = (float) (1 - Math.exp(-2 * Math.PI * 3000 / rate));
+                          float b = (float) (1 - Math.exp(-2 * Math.PI * 300 / rate));
+                          for (int i = 0; i + ch <= buf.getBufferLength() && used < out.length; i += ch) {
+                              float mid = ch == 1 ? data[i] : (data[i] + data[i + 1]) / 2f;
+                              float side = ch == 1 ? 0 : (data[i] - data[i + 1]) / 2f;
+                              ml += a * (mid - ml); mh += b * (ml - mh);
+                              sl += a * (side - sl); sh += b * (sl - sh);
+                              sum += Math.abs(ml - mh) - 0.8f * Math.abs(sl - sh);
+                              if (++count == rate / 10) {
+                                  out[used++] = Math.max(0, sum / count);
+                                  sum = 0;
+                                  count = 0;
+                              }
+                          }
+                          bits.closeFrame();
+                      }
+                  }
+                  float[] env = Arrays.copyOf(out, used), sorted = env.clone();
+                  Arrays.sort(sorted);
+                  float ref = used == 0 ? 1 : Math.max(1, sorted[used * 3 / 4]);
+                  for (int i = 0; i < used; i++) env[i] = Math.min(1, env[i] / ref);
+                  return env;
+              }
+
+              // berapa detik lirik harus dimundurkan (positif = vokal mulai lebih lambat)
+              private static float find(float[] env, List<Lyrics.Line> lines) {
+                  int n = env.length;
+                  float[] sum = new float[n + 1];
+                  for (int i = 0; i < n; i++) sum[i + 1] = sum[i] + env[i];
+                  List<int[]> sung = new ArrayList<>(); // {mulai, selesai, ada jeda sebelumnya}
+                  int previous = 0;
+                  for (int i = 0; i < lines.size(); i++) {
+                      var l = lines.get(i);
+                      if (l.text().equals("...")) continue;
+                      int from = Math.round(l.time() * 10);
+                      float end = l.time() + 0.09f * l.text().length() + 0.8f;
+                      if (i + 1 < lines.size()) end = Math.min(end, lines.get(i + 1).time());
+                      int to = Math.max(from + 3, Math.round(end * 10));
+                      sung.add(new int[]{from, to, from - previous > 25 ? 1 : 0});
+                      previous = to;
+                  }
+                  if (sung.size() < 4) return 0;
+                  float best = -9, zero = -9;
+                  int bestShift = 0;
+                  for (int shift = -450; shift <= 1200; shift++) {
+                      float inside = 0, onset = 0;
+                      int length = 0, onsets = 0, fit = 0;
+                      for (int[] line : sung) {
+                          int from = line[0] + shift, to = line[1] + shift;
+                          if (from < 0 || to > n) continue;
+                          fit++;
+                          inside += sum[to] - sum[from];
+                          length += to - from;
+                          if (line[2] == 1 && from >= 20 && from + 15 <= n) {
+                              onset += (sum[from + 15] - sum[from]) / 15 - (sum[from] - sum[from - 20]) / 20;
+                              onsets++;
+                          }
+                      }
+                      if (fit < sung.size() * 0.9f || length == 0 || n <= length) continue;
+                      float score = inside / length - (sum[n] - inside) / (n - length)
+                              + (onsets > 0 ? onset / onsets : 0) - Math.abs(shift) * 0.00002f;
+                      if (shift == 0) zero = score;
+                      if (score > best) { best = score; bestShift = shift; }
+                  }
+                  // hanya geser kalau hasilnya jelas lebih cocok
+                  return best > zero + 0.06f ? bestShift / 10f : 0;
+              }
+          }
+          VZEOF
           mkdir -p "$(dirname 'src/main/java/vizko/music/Lyrics.java')"
           cat > 'src/main/java/vizko/music/Lyrics.java' <<'VZEOF'
           package vizko.music;
@@ -1330,6 +1448,7 @@ jobs:
                   song = c;
                   lines = List.of();
                   status = "Mencari lirik...";
+                      AutoSync.reset();
                   float duration = p.duration;
                   Thread t = new Thread(() -> load(c, duration), "VizkoLyrics");
                   t.setDaemon(true);
@@ -1354,7 +1473,7 @@ jobs:
                       if (Files.exists(local)) { show(c, Files.readString(local), null, "File .lrc"); return; }
                       var request = HttpRequest.newBuilder(URI.create("https://lrclib.net/api/search?q="
                                       + URLEncoder.encode(clean(name), StandardCharsets.UTF_8)))
-                              .header("User-Agent", "VizkoMusic/1.9.0").timeout(Duration.ofSeconds(20)).build();
+                              .header("User-Agent", "VizkoMusic/1.10.0").timeout(Duration.ofSeconds(20)).build();
                       var response = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
                       JsonObject best = null;
                       double score = Double.MAX_VALUE;
@@ -1447,6 +1566,7 @@ jobs:
                   source = from;
                   lines = list;
                   status = list.isEmpty() ? "Lirik tidak ketemu" : "";
+                      if (timed) AutoSync.start(c, List.copyOf(list));
               }
           }
           VZEOF
@@ -1489,5 +1609,5 @@ jobs:
         run: gradle build --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: vizkomusic-v1.9.0
+          name: vizkomusic-v1.10.0
           path: build/libs/*.jar
